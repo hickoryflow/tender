@@ -42,6 +42,21 @@ func Fetch(ctx context.Context, client *http.Client, url, dest, wantSHA256 strin
 	if client == nil {
 		client = http.DefaultClient
 	}
+	// A cache link may redirect to presigned storage on another host. Go
+	// would send the signed link there as Referer, so drop it on redirects.
+	c := *client
+	check := client.CheckRedirect
+	c.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		r.Header.Del("Referer")
+		if check != nil {
+			return check(r, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	client = &c
 	if got, err := FileSHA256(dest); err == nil {
 		if got == want {
 			return nil

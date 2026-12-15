@@ -158,3 +158,47 @@ func TestFetchChecksFreeSpaceBeforeWriting(t *testing.T) {
 		t.Fatalf("part file should exist and be empty: %v", err)
 	}
 }
+
+// A cache link that redirects to presigned storage on another host resumes
+// with Range there and never hands the signed link over as Referer.
+func TestFetchFollowsRedirectWithoutReferer(t *testing.T) {
+	data, sum := testFile()
+	var referer string
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		referer = r.Header.Get("Referer")
+		http.ServeContent(w, r, "m", time.Time{}, bytes.NewReader(data))
+	}))
+	defer store.Close()
+	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, store.URL+"/bucket/m?X-Amz-Signature=x", http.StatusFound)
+	}))
+	defer cache.Close()
+
+	dest := filepath.Join(t.TempDir(), "m.gguf")
+	if err := os.WriteFile(dest+".part", data[:1000], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Go sets Referer on a redirect when the request had one, as a browser would.
+	client := &http.Client{Transport: refererTransport{}}
+	if err := Fetch(context.Background(), client, cache.URL+"/cache/m?sig=secret", dest, sum, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
+		t.Fatal("downloaded file differs")
+	}
+	if referer != "" {
+		t.Fatalf("storage got Referer %q", referer)
+	}
+}
+
+// refererTransport sets Referer on every request that lacks one, as the
+// signed link would be sent if Fetch did not remove it.
+type refererTransport struct{}
+
+func (refererTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Header.Get("Referer") == "" && r.Response == nil {
+		r = r.Clone(r.Context())
+		r.Header.Set("Referer", r.URL.String())
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
