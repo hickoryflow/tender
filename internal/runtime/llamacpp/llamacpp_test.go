@@ -37,6 +37,7 @@ func checkServerFlags(t *testing.T, args, env []string) {
 		{"--log-verbosity", "2"},
 		{"--no-slots"},
 		{"--offline"},
+		{"--embeddings"},
 	} {
 		i := slices.Index(args, want[0])
 		if i < 0 || (len(want) == 2 && (i+1 >= len(args) || args[i+1] != want[1])) {

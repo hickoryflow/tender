@@ -31,7 +31,7 @@ On macOS, a tarball fetched with Go's HTTP client gets no quarantine attribute, 
 
 ```
 llama-server --model <file.gguf> --alias <model> --host 127.0.0.1 --port <port> \
-  --offline --no-ui --no-slots --cache-ram 0 \
+  --offline --no-ui --no-slots --cache-ram 0 --embeddings \
   --log-verbosity 2 --log-colors off [--ctx-size N]
 ```
 
@@ -72,6 +72,7 @@ In memory:
 
 - `--cache-ram 0` disables the RAM prompt cache that keeps idle slots' prompts. It defaults to 8192 MiB.
 - `--no-slots` turns off `GET /slots`, which shows running requests.
+- `--embeddings` serves `/v1/embeddings`. On b12977 chat still works with it on, so Tender passes it for every model. A chat model answers embeddings with a 400 (pooling type none); an embedding model such as bge-small-en-v1.5 returns vectors.
 - A slot still reuses its KV cache for the next request on the same slot (`cache_n: 15` on a repeated prompt). A `cache_prompt: false` request skips that reuse (`cache_n: 0`), which is what the proxy sends for `no_store`.
 
 ## What the adapter does with this

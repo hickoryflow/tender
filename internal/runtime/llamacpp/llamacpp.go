@@ -111,7 +111,9 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 //   - --no-slots turns off /slots, which shows prompts of running requests;
 //   - --slot-save-path, --lookup-cache-dynamic, --log-file and
 //     --log-prompts-dir are never passed, so nothing is written to disk;
-//   - --offline stops llama-server from reaching the network.
+//   - --offline stops llama-server from reaching the network;
+//   - --embeddings serves /v1/embeddings for embedding models. Chat still
+//     works with it on, so it is passed for every model.
 func serverArgs(modelPath, model string, port, ctxSize int) []string {
 	args := []string{
 		"--model", modelPath,
@@ -122,6 +124,7 @@ func serverArgs(modelPath, model string, port, ctxSize int) []string {
 		"--no-ui",
 		"--no-slots",
 		"--cache-ram", "0",
+		"--embeddings",
 		"--log-verbosity", "2",
 		"--log-colors", "off",
 	}
