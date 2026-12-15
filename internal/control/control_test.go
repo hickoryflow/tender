@@ -244,4 +244,15 @@ func TestSignedCallRefusals(t *testing.T) {
 	if len(mock.Heartbeats(client.NodeID)) != 0 {
 		t.Fatal("mock stored a refused heartbeat")
 	}
+	// Deregistering revokes the key; a repeat call's 401 counts as done.
+	hb.Hardware.Accelerator = "cpu"
+	if err := client.Deregister(ctx); err != nil {
+		t.Fatalf("deregister: %v", err)
+	}
+	if _, err := client.Heartbeat(ctx, hb); !errors.As(err, &se) || se.Status != http.StatusUnauthorized {
+		t.Fatalf("heartbeat after deregister: %v", err)
+	}
+	if err := client.Deregister(ctx); err != nil {
+		t.Fatalf("repeat deregister: %v", err)
+	}
 }

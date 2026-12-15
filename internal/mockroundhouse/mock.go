@@ -77,6 +77,7 @@ func New(opts Options) (*Server, error) {
 	}
 	m := http.NewServeMux()
 	m.HandleFunc("POST /api/nodes/enroll", s.enroll)
+	m.HandleFunc("DELETE /api/nodes/{id}", s.signed(s.deregister))
 	m.HandleFunc("POST /api/nodes/{id}/heartbeat", s.signed(s.heartbeat))
 	m.HandleFunc("GET /api/nodes/{id}/placement", s.signed(s.getPlacement))
 	m.HandleFunc("POST /api/nodes/{id}/events", s.signed(s.postEvents))
@@ -260,6 +261,14 @@ func (s *Server) signed(h signedHandler) http.HandlerFunc {
 		}
 		h(w, r, id, body)
 	}
+}
+
+// deregister forgets the node and its key, as an admin revoke does.
+func (s *Server) deregister(w http.ResponseWriter, r *http.Request, id string, body []byte) {
+	s.mu.Lock()
+	delete(s.nodes, id)
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request, id string, body []byte) {

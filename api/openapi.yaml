@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.0.1
+  version: 1.1.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -50,6 +50,24 @@ paths:
               schema: {$ref: '#/components/schemas/EnrollResponse'}
         '401': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
+  /api/nodes/{id}:
+    delete:
+      operationId: deregister
+      summary: Remove this node, called by `tender leave`
+      description: |
+        Roundhouse deletes the node's public key, exactly like an admin revoke,
+        and drops the node from routing at once. A repeat call fails the
+        signature check with 401 because the key is gone; Tender treats 401
+        here as already removed and wipes the node anyway.
+      security: [{nodeSignature: []}]
+      parameters: [{$ref: '#/components/parameters/NodeID'}]
+      responses:
+        '204': {description: Removed}
+        '401':
+          description: "Bad signature, or the node was already removed"
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorBody'}
   /api/nodes/{id}/heartbeat:
     post:
       operationId: heartbeat
@@ -155,12 +173,13 @@ components:
       description: Error
       content:
         application/json:
-          schema:
-            type: object
-            required: [message]
-            properties:
-              message: {type: string, description: Never contains prompt or response content}
+          schema: {$ref: '#/components/schemas/ErrorBody'}
   schemas:
+    ErrorBody:
+      type: object
+      required: [message]
+      properties:
+        message: {type: string, description: Never contains prompt or response content}
     EnrollRequest:
       type: object
       required: [token, public_key, hostname, tender_version]

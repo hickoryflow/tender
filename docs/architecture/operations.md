@@ -10,7 +10,7 @@ Reference for commands, config and files. The plain-language guide is in [../use
 | `tender status` | Connection, placement version, models loaded and queue depth. Needs no root |
 | `tender logs` | Follows the service log (journald or the launchd log). Lifecycle events only |
 | `tender drain` / `tender undrain` | Stops or resumes taking new requests; running requests finish. Heartbeats report `draining` |
-| `tender leave` | Unloads models first (stopping the service leaves runtimes running), then uninstalls the service and removes the key and state file. The contract has no deregister call, so an admin removes the node in Roundhouse. Model files stay in `model_dir` |
+| `tender leave [--local-only]` | Calls `DELETE /api/nodes/{id}` (a 401 counts as already removed), which stops routing at once. Then unloads models (stopping the service leaves runtimes running), uninstalls the service and removes the key and state file. If Roundhouse can't be reached it changes nothing; `--local-only` skips Roundhouse and leaves the node for an admin to remove. Model files stay in `model_dir` |
 | `tender run` | The service entry point: heartbeat loop, proxy and placement loop. At start it brings back the placement in the state file, adopting runtimes still running. Exits 0 on SIGTERM and leaves runtimes running |
 
 The service uses systemd on Linux and WSL and launchd on macOS, restarts on failure and starts at boot. Runtime processes outlive a Tender restart (`KillMode=process`, `AbandonProcessGroup`) and the new Tender adopts them.

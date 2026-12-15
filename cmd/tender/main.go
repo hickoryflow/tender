@@ -302,10 +302,15 @@ func undrain(args []string) error {
 	return nil
 }
 
-// leave unloads every model before it removes the service, since stopping the
-// service leaves runtime processes running. The contract has no deregister
-// call, so the node stays listed in Roundhouse until an admin removes it.
+// leave removes the node from Roundhouse first, which stops new requests,
+// then unloads every model before it removes the service, since stopping the
+// service leaves runtime processes running.
 func leave(args []string) error {
+	fs := flag.NewFlagSet("leave", flag.ContinueOnError)
+	localOnly := fs.Bool("local-only", false, "clean up this machine without telling Roundhouse, such as when Roundhouse is gone")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	mgr, err := service.New()
 	if err != nil {
 		return err
@@ -320,6 +325,20 @@ func leave(args []string) error {
 	}
 	if st.NodeID == "" {
 		return errors.New("this node has not joined")
+	}
+
+	if !*localOnly {
+		id, err := identity.Load(cfg.KeyFile())
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err = control.New(cfg.RoundhouseURL, id, st.NodeID).Deregister(ctx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("removing the node from Roundhouse: %w (nothing changed; run tender leave --local-only to clean up this machine anyway)", err)
+		}
+		fmt.Println("Removed from Roundhouse.")
 	}
 
 	// The running service drains each model before unloading it.
@@ -364,7 +383,11 @@ func leave(args []string) error {
 	if err := config.Save(cfgPath, cfg); err != nil {
 		return err
 	}
-	fmt.Printf("Left. Node %s still appears in Roundhouse until an admin removes it there.\n", st.NodeID)
+	if *localOnly {
+		fmt.Printf("Left. Node %s still appears in Roundhouse until an admin removes it there.\n", st.NodeID)
+	} else {
+		fmt.Println("Left.")
+	}
 	fmt.Printf("Downloaded models stay in %s; delete them to free the space.\n", cfg.ModelDir)
 	return nil
 }

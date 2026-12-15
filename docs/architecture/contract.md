@@ -10,6 +10,7 @@
 | `POST /api/nodes/{id}/heartbeat` | Tender to Roundhouse | Reports hardware, runtimes, models and queue depth every 10 seconds. The reply carries the current placement version and any Tender update wanted |
 | `GET /api/nodes/{id}/placement` | Tender to Roundhouse | Fetches the desired models when the placement version changes |
 | `POST /api/nodes/{id}/events` | Tender to Roundhouse | Reports downloads, loads, unloads, drains, rejections and failures |
+| `DELETE /api/nodes/{id}` | Tender to Roundhouse | Removes the node on `tender leave`, the same as an admin revoke. A repeat call gets 401 because the key is gone, which Tender treats as already removed |
 | `POST /v1/chat/completions`, `POST /v1/embeddings` | Roundhouse to Tender's proxy | OpenAI-format inference, passed through to the runtime |
 
 ## Authentication

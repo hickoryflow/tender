@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -109,6 +110,17 @@ func (c *Client) PostEvents(ctx context.Context, events []contract.Event) error 
 		return nil
 	}
 	return c.do(ctx, http.MethodPost, c.nodePath("events"), true, contract.EventBatch{Events: events}, http.StatusAccepted, nil)
+}
+
+// Deregister removes this node from Roundhouse. A 401 means the node's key
+// is already gone, so Deregister treats it as success.
+func (c *Client) Deregister(ctx context.Context) error {
+	err := c.do(ctx, http.MethodDelete, "/api/nodes/"+url.PathEscape(c.NodeID), true, nil, http.StatusNoContent, nil)
+	var se *StatusError
+	if errors.As(err, &se) && se.Status == http.StatusUnauthorized {
+		return nil
+	}
+	return err
 }
 
 func (c *Client) nodePath(call string) string {
