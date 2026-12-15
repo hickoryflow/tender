@@ -53,7 +53,7 @@ The interface has eight operations:
 
 All three runtimes share one supervision design. Ollama is not supported because its main job, installing and managing models, is what Tender does itself.
 
-Each server process leads its own process group. On unload, and after a crash before a restart, Tender kills the whole group, because vLLM's engine core outlives a crashed API server and keeps its memory.
+Each server process leads its own process group. On unload, and after a crash before a restart, Tender kills the whole group, because vLLM's engine core outlives a crashed API server and keeps its memory. When a server crashed while Tender was down, the next start kills what is left of its group. A pid cannot be reused while its group has members, so the leftovers can only be the crashed server's. A pid that is running again with another start time belongs to another program, and Tender leaves it and its group alone.
 
 ### vLLM and MLX
 
@@ -91,7 +91,7 @@ Tender compares what Roundhouse wants with what the node has, and closes the gap
 
 Details:
 
-- **Fit check.** The memory the additions need (`memory_mb`) must fit in free system memory plus what the removed models hold. Downloads (`size_mb`, for files not already on disk) must fit in free disk and under `disk_limit_gb`. A runtime the node has no adapter for is also a rejection. GPU memory is not checked yet.
+- **Fit check.** The memory the additions need (`memory_mb`) must fit in free system memory, plus free NVIDIA GPU memory from `nvidia-smi` when it is installed, plus what the removed models hold. Apple silicon and the DGX Spark share one memory between CPU and GPU, so system memory already covers them (`nvidia-smi` reports no separate memory there). Heartbeats still report system memory only, because the contract has no GPU memory field. Downloads (`size_mb`, for files not already on disk) must fit in free disk and under `disk_limit_gb`. A runtime the node has no adapter for is also a rejection.
 - **What counts as a change.** A model is reloaded when its runtime, runtime version, checksum or context changes. The `source` link is ignored, since it changes on every fetch.
 - **Time limits.** Draining waits up to 2 minutes, then unloads anyway. A loaded model has 10 minutes to pass its health check.
 - **A model that fails to come up** is reported `failed` and the rest of the placement still applies. The next placement version retries it.
@@ -101,8 +101,8 @@ Details:
 
 | Failure | Behaviour |
 | --- | --- |
-| Runtime crash | Restart with backoff and report it. After three failures the model is marked failed until the placement changes |
-| Roundhouse unreachable | Keep serving the last known placement. The proxy still accepts valid tokens, because it verifies them with the stored public key |
+| Runtime crash | Restart with backoff (1 s, then 2 s, up to 30 s). Until the restarted runtime passes its health check, the model shows `loading` in heartbeats and the proxy refuses it, and a `failed` event says it is restarting; a `ready` event follows. Three crashes without 10 stable minutes between them mark the model failed, and the runtime unhealthy, until the next placement version, which retries it |
+| Roundhouse unreachable | Keep serving the last known placement. The proxy still accepts valid tokens, because it verifies them with the stored public key. Events wait in a queue of up to 1000, which drops download progress first when full, and are sent in order once a heartbeat succeeds |
 | Tender restart or reboot | Reload the last placement from a small local state file and bring the same models back up |
 | Rejected placement | The node keeps its previous state, and the Roundhouse admin console shows why |
 
@@ -114,5 +114,13 @@ An admin updates one node at a time from the Roundhouse console. Tender never up
 2. Tender downloads the binary and verifies its signature against a release key built into the running binary. That key is kept offline, so a compromised Roundhouse cannot push code to nodes.
 3. Tender drains, swaps the binary and restarts through the service manager. Runtime processes keep running and the new Tender adopts them, so no model reloads.
 4. If the new version sends no healthy heartbeat within five minutes, the previous binary is restored.
+
+How it works, in `internal/update`:
+
+- **The release key** is an Ed25519 public key set at build time with `-ldflags "-X main.releaseKey=..."`. A build without one refuses every update. `scripts/release.sh` builds and signs the release binaries; `internal/update/testdata/dev-release.key` is a dev key for tests and local builds.
+- **Download.** The binary goes to `<data>/updates/`, and its SHA-256 and signature are checked before anything changes. A failed download or a bad signature is reported as a `failed` event, the node keeps serving, and it tries that version again after 10 minutes.
+- **Swap.** Tender drains (up to 2 minutes), copies itself to `<binary>.previous`, writes `<data>/update.json` with a deadline, renames the new binary into place, and exits with code 75. The service manager restarts it, since neither systemd nor launchd restarts a clean exit.
+- **Watchdog.** Before exiting, Tender starts `<binary>.previous update-watchdog` in its own process group. When `update.json` is still open at the deadline, the watchdog puts the previous binary back and restarts the service. The new Tender closes `update.json` after its first heartbeat Roundhouse accepts, and starts a watchdog again if a reboot killed it.
+- **After a rollback** the previous Tender sends a `failed` event naming the version, and ignores that version until Roundhouse wants another one.
 
 Runtime updates take the same path, except the affected models are drained and reloaded.

@@ -10,8 +10,8 @@ Reference for commands, config and files. The plain-language guide is in [../use
 | `tender status` | Connection, placement version, models loaded and queue depth. Needs no root |
 | `tender logs` | Follows the service log (journald or the launchd log). Lifecycle events only |
 | `tender drain` / `tender undrain` | Stops or resumes taking new requests; running requests finish. Heartbeats report `draining` |
-| `tender leave [--local-only]` | Calls `DELETE /api/nodes/{id}` (a 401 counts as already removed), which stops routing at once. Then unloads models (stopping the service leaves runtimes running), uninstalls the service and removes the key and state file. If Roundhouse can't be reached it changes nothing; `--local-only` skips Roundhouse and leaves the node for an admin to remove. Model files stay in `model_dir` |
-| `tender run` | The service entry point: heartbeat loop, proxy and placement loop. At start it brings back the placement in the state file, adopting runtimes still running. Exits 0 on SIGTERM and leaves runtimes running |
+| `tender leave [--local-only]` | Calls `DELETE /api/nodes/{id}` (a 401 counts as already removed), which stops routing at once. Then unloads models (stopping the service leaves runtimes running), uninstalls the service and removes the key, the state file and any `update.json`. If Roundhouse can't be reached it changes nothing; `--local-only` skips Roundhouse and leaves the node for an admin to remove. Model files stay in `model_dir` |
+| `tender run` | The service entry point: heartbeat loop, proxy and placement loop. At start it brings back the placement in the state file, adopting runtimes still running. Exits 0 on SIGTERM and 75 after installing an update, so the service manager starts the new binary; either way runtimes keep running |
 
 The service uses systemd on Linux and WSL and launchd on macOS, restarts on failure and starts at boot. Runtime processes outlive a Tender restart (`KillMode=process`, `AbandonProcessGroup`) and the new Tender adopts them.
 
@@ -38,5 +38,18 @@ The service uses systemd on Linux and WSL and launchd on macOS, restarts on fail
 | Status socket, for `tender status` (any user) | `/run/tender/status.sock` | `/var/run/tender/status.sock` |
 | Control socket, for `drain`, `undrain` and `leave` (root only) | `/run/tender/control.sock` | `/var/run/tender/control.sock` |
 | Runtime process logs and pid files | `<data>/llamacpp/` | same |
+| Update in progress, and the watchdog's log | `<data>/update.json`, `<data>/update-watchdog.log` | same |
+| Previous binary, kept for rollback | `<binary>.previous`, next to the installed `tender` | same |
 
 Set `TENDER_CONFIG` to use a config file somewhere else.
+
+## Releases
+
+`scripts/release.sh <version>` cross-builds `tender` for linux/amd64, linux/arm64 and darwin/arm64 into `dist/`, with the version and the release public key built in. It writes a `.sha256` and a `.sig` (base64 Ed25519 signature over the binary) next to each one. It needs only a shell and Go, so it runs the same on a laptop, GitHub or Gitea.
+
+```sh
+go run ./cmd/tender-release keygen /secure/release.key   # once; prints the public key
+RELEASE_KEY=/secure/release.key sh scripts/release.sh 1.2.0
+```
+
+Without `RELEASE_KEY` the script signs with the dev key and warns; those binaries must not reach a real node. Roundhouse serves the binary from its cache and passes the `.sha256` and `.sig` contents in `tender_update`. The mock does the same through `PUT /admin/nodes/{id}/tender-update?version=V&signature=S` with the binary as the body.

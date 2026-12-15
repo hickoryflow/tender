@@ -2,6 +2,7 @@ package supervise
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -175,6 +176,63 @@ func TestCrashAndStopEndTheWholeProcessGroup(t *testing.T) {
 	p.Stop()
 	if alive(second) {
 		t.Fatalf("child %d of a stopped process still running", second)
+	}
+}
+
+// A runtime that crashes while Tender is down leaves its children behind in
+// its process group. The next Start kills them, but leaves alone a process
+// that reused the recorded pid, and its group.
+func TestStartCleansUpOrphansOfADeadLeader(t *testing.T) {
+	dir := t.TempDir()
+	childFile := filepath.Join(dir, "child")
+	script := "(trap '' TERM; exec sleep 60) & echo $! > " + childFile + "; wait"
+	s := spec(t, dir, script)
+	p, err := Start(s, Options{StopTimeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var child int
+	waitFor(t, "the child to start", func() bool {
+		b, _ := os.ReadFile(childFile)
+		child, err = strconv.Atoi(strings.TrimSpace(string(b)))
+		return err == nil && alive(child)
+	})
+	leader := p.PID()
+	p.Detach() // Tender exits
+	syscall.Kill(leader, syscall.SIGKILL)
+	waitFor(t, "the leader to die", func() bool { return !alive(leader) })
+	if !alive(child) {
+		t.Fatal("the child died with its leader; the test cannot show the cleanup")
+	}
+
+	p2, err := Start(s, Options{StopTimeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Stop()
+	waitFor(t, "the orphaned child to be killed", func() bool { return !alive(child) })
+	if p2.PID() == leader {
+		t.Fatal("Start adopted a dead leader")
+	}
+
+	// An unrelated group leader now holds the pid in the pid file.
+	other := exec.Command("sleep", "60")
+	other.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { other.Process.Kill(); other.Wait() }()
+	s2 := spec(t, t.TempDir(), "exec sleep 60")
+	if err := writePIDFile(s2.PIDFile, pidFile{PID: other.Process.Pid, Start: "Mon Jan  1 00:00:00 2001", Path: s2.Path, Args: s2.Args}); err != nil {
+		t.Fatal(err)
+	}
+	p3, err := Start(s2, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p3.Stop()
+	if !alive(other.Process.Pid) {
+		t.Fatal("Start killed a process that reused the recorded pid")
 	}
 }
 

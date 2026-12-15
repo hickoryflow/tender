@@ -14,5 +14,6 @@ Most of the time you can forget Tender is there. These are the few things you mi
 
 - **Your conversations stay private.** Tender never saves what people ask the models or what the models answer.
 - **Updates are handled for you.** Your admin updates Tender from Roundhouse, and if an update goes wrong it undoes itself.
+- **If a model crashes**, Tender starts it again by itself. If it keeps crashing, Tender stops trying and tells your admin.
 - **Restarts are fine.** After a restart or a power cut, Tender starts again and brings back the same models.
 - **If Roundhouse goes down**, the computer keeps running the models it already has.
