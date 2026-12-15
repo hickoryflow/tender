@@ -193,6 +193,9 @@ func (p *Process) Detach() {
 
 func (p *Process) supervise(exited <-chan error) {
 	defer close(p.done)
+	// live is false while exited reports a launch that failed, whose pid is
+	// the old process's and must not be signalled again.
+	live := true
 	for {
 		startedAt := time.Now()
 		select {
@@ -204,6 +207,11 @@ func (p *Process) supervise(exited <-chan error) {
 			p.crashes++
 			crashes, pid := p.crashes, p.pid
 			p.mu.Unlock()
+			// Children of the dead process, such as vLLM's engine core,
+			// keep its process group and would hold their memory forever.
+			if live {
+				killGroup(pid)
+			}
 			p.emit(Event{Kind: EventCrashed, PID: pid, Crashes: crashes, Err: err})
 			if crashes >= p.opts.MaxCrashes {
 				p.finish(Failed, Event{Kind: EventFailed, PID: pid, Crashes: crashes, Err: err})
@@ -225,10 +233,10 @@ func (p *Process) supervise(exited <-chan error) {
 				// A process that cannot start counts as a crash.
 				failed := make(chan error, 1)
 				failed <- err
-				exited = failed
+				exited, live = failed, false
 				continue
 			}
-			exited = ch
+			exited, live = ch, true
 			p.mu.Lock()
 			p.state, p.pid = Running, newPID
 			p.mu.Unlock()
@@ -236,12 +244,8 @@ func (p *Process) supervise(exited <-chan error) {
 
 		case <-p.quit:
 			pid := p.PID()
-			signal(pid, syscall.SIGTERM)
-			select {
-			case <-exited:
-			case <-time.After(p.opts.StopTimeout):
-				signal(pid, syscall.SIGKILL)
-				<-exited
+			if live {
+				stopGroup(pid, exited, p.opts.StopTimeout)
 			}
 			p.finish(Stopped, Event{Kind: EventStopped, PID: pid})
 			return
@@ -318,15 +322,52 @@ func (p *Process) adopt() (pid int, exited <-chan error, ok bool) {
 	if pf.Path == p.spec.Path && slices.Equal(pf.Args, p.spec.Args) {
 		return pf.PID, ch, true
 	}
-	signal(pf.PID, syscall.SIGTERM)
-	select {
-	case <-ch:
-	case <-time.After(p.opts.StopTimeout):
-		signal(pf.PID, syscall.SIGKILL)
-		<-ch
-	}
+	stopGroup(pf.PID, ch, p.opts.StopTimeout)
 	os.Remove(p.spec.PIDFile)
 	return 0, nil, false
+}
+
+// StopRecorded stops the process recorded in pidFile, with its whole process
+// group, if it is still running, and removes the file. An adapter uses it to
+// unload a model whose server a previous Tender left running.
+func StopRecorded(pidFile string, timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	pf, err := readPIDFile(pidFile)
+	if err != nil {
+		return
+	}
+	if start, err := startTime(pf.PID); err == nil && pf.PID > 0 && start == pf.Start {
+		stopGroup(pf.PID, watch(pf.PID, pf.Start, nil), timeout)
+	}
+	os.Remove(pidFile)
+}
+
+// stopGroup stops the process group that pid leads: SIGTERM to the group,
+// then, once the leader has exited (exited) or timeout has passed, waits out
+// the rest of timeout for the other members and SIGKILLs any that are left.
+func stopGroup(pid int, exited <-chan error, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	signal(pid, syscall.SIGTERM)
+	select {
+	case <-exited:
+	case <-time.After(timeout):
+		signal(pid, syscall.SIGKILL)
+		<-exited
+	}
+	for time.Now().Before(deadline) && syscall.Kill(-pid, 0) == nil {
+		time.Sleep(50 * time.Millisecond)
+	}
+	killGroup(pid)
+}
+
+// killGroup SIGKILLs what is left of the process group pid led. It never
+// falls back to pid alone, which may belong to another process by now.
+func killGroup(pid int) {
+	if pid > 0 {
+		syscall.Kill(-pid, syscall.SIGKILL)
+	}
 }
 
 // watch reports when an adopted process, which is not Tender's child and so
