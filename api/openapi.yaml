@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.2.0
+  version: 1.3.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -214,6 +214,8 @@ components:
             memory_total_mb: {type: integer, minimum: 0}
             memory_free_mb: {type: integer, minimum: 0}
             disk_free_mb: {type: integer, minimum: 0}
+            gpu_memory_total_mb: {type: integer, minimum: 0, description: "NVIDIA GPU memory summed over all GPUs. Only on nodes with dedicated NVIDIA GPU memory; unified-memory nodes (Apple silicon, DGX Spark) leave it out and memory_total_mb applies. A model that fits the sum may still not fit one GPU, so the node's own fit check can reject it"}
+            gpu_memory_free_mb: {type: integer, minimum: 0, description: "Free NVIDIA GPU memory summed over all GPUs; for information only, since it moves with load"}
         runtimes:
           type: array
           items:

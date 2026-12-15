@@ -101,6 +101,7 @@ func TestEnrollHeartbeatPlacementEventsMatchContract(t *testing.T) {
 		Hardware: contract.Hardware{
 			OS: "linux", WSL: true, Accelerator: "nvidia",
 			MemoryTotalMB: 32000, MemoryFreeMB: 9000, DiskFreeMB: 500000,
+			GPUMemoryTotalMB: 48000, GPUMemoryFreeMB: 30000,
 		},
 		Runtimes:     []contract.RuntimeStatus{{Name: contract.VLLM, Version: "0.9.1", Healthy: true}},
 		ModelsOnDisk: []string{"qwen3-coder-30b"},

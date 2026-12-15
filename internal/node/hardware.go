@@ -14,9 +14,9 @@ import (
 )
 
 // ReadHardware reports this machine for the heartbeat: OS, accelerator,
-// system memory, and free space on the file system that holds modelDir.
-// Memory is system RAM, which on Apple silicon is also the GPU's unified
-// memory. NVIDIA GPU memory is read separately by NvidiaMemory.
+// system memory, NVIDIA GPU memory when the GPUs have their own, and free
+// space on the file system that holds modelDir. Memory is system RAM, which on
+// Apple silicon and the DGX Spark is also the GPU's unified memory.
 func ReadHardware(modelDir string) contract.Hardware {
 	hw := contract.Hardware{OS: goruntime.GOOS, Accelerator: "cpu"}
 	switch {
@@ -35,6 +35,9 @@ func ReadHardware(modelDir string) contract.Hardware {
 		hw.MemoryTotalMB, hw.MemoryFreeMB = linuxMemory()
 	} else {
 		hw.MemoryTotalMB, hw.MemoryFreeMB = darwinMemory()
+	}
+	if hw.Accelerator == "nvidia" {
+		hw.GPUMemoryTotalMB, hw.GPUMemoryFreeMB = NvidiaMemory()
 	}
 	var st syscall.Statfs_t
 	if syscall.Statfs(modelDir, &st) == nil {
