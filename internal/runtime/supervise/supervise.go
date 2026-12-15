@@ -1,0 +1,404 @@
+// Package supervise runs one runtime server process, such as llama-server for
+// one model, and keeps it running: it restarts the process with backoff when it
+// crashes, marks it failed after repeated crashes, and records it in a pid file
+// so a restarted Tender adopts the still-running process instead of starting
+// another. Every runtime adapter (llama.cpp, vLLM, MLX) supervises its
+// processes with it.
+package supervise
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Spec describes the process to run.
+type Spec struct {
+	Path string
+	Args []string
+	// Env is the full environment; nil inherits Tender's.
+	Env []string
+	Dir string
+	// LogFile receives the process's stdout and stderr. The process writes to
+	// the file directly, never to a pipe, so it keeps running when Tender exits.
+	LogFile string
+	// PIDFile records the running process so a later Start can adopt it.
+	PIDFile string
+}
+
+// State is where a supervised process is in its life.
+type State string
+
+const (
+	Running    State = "running"
+	Restarting State = "restarting"
+	Failed     State = "failed"
+	Stopped    State = "stopped"
+	Detached   State = "detached"
+)
+
+// EventKind names a lifecycle event.
+type EventKind string
+
+const (
+	EventStarted EventKind = "started"
+	EventAdopted EventKind = "adopted"
+	EventCrashed EventKind = "crashed"
+	EventFailed  EventKind = "failed"
+	EventStopped EventKind = "stopped"
+)
+
+// Event reports a lifecycle change. Crashes counts crashes since the process
+// last ran for Options.StableAfter.
+type Event struct {
+	Kind    EventKind
+	PID     int
+	Crashes int
+	Err     error
+}
+
+// Options tune supervision. Zero values take the defaults in brackets.
+type Options struct {
+	MaxCrashes  int           // crashes before the process is marked failed [3]
+	BaseBackoff time.Duration // wait before the first restart, doubled after each crash [1s]
+	MaxBackoff  time.Duration // longest wait between restarts [30s]
+	StableAfter time.Duration // a run this long resets the crash count [10m]
+	StopTimeout time.Duration // wait after SIGTERM before SIGKILL [10s]
+	// OnEvent, when set, receives every lifecycle event. It is called from
+	// the supervising goroutine and must not block.
+	OnEvent func(Event)
+}
+
+// Process is one supervised process.
+type Process struct {
+	spec Spec
+	opts Options
+
+	mu      sync.Mutex
+	state   State
+	pid     int
+	crashes int
+
+	quit     chan struct{} // closed by Stop
+	release  chan struct{} // closed by Detach
+	done     chan struct{} // closed when supervision ends
+	stopOnce sync.Once
+}
+
+// pidFile is the JSON in Spec.PIDFile. Start is the process start time as ps
+// reports it, which tells the recorded process apart from a later one that
+// reuses its pid.
+type pidFile struct {
+	PID   int      `json:"pid"`
+	Start string   `json:"start"`
+	Path  string   `json:"path"`
+	Args  []string `json:"args"`
+}
+
+// Start adopts the process recorded in spec.PIDFile when it is still running
+// with the same path and arguments, and otherwise starts a new one. A recorded
+// process that is still running with different arguments is stopped first. It
+// returns an error only when a new process cannot be started at all.
+func Start(spec Spec, opts Options) (*Process, error) {
+	if opts.MaxCrashes <= 0 {
+		opts.MaxCrashes = 3
+	}
+	if opts.BaseBackoff <= 0 {
+		opts.BaseBackoff = time.Second
+	}
+	if opts.MaxBackoff <= 0 {
+		opts.MaxBackoff = 30 * time.Second
+	}
+	if opts.StableAfter <= 0 {
+		opts.StableAfter = 10 * time.Minute
+	}
+	if opts.StopTimeout <= 0 {
+		opts.StopTimeout = 10 * time.Second
+	}
+	p := &Process{
+		spec:    spec,
+		opts:    opts,
+		quit:    make(chan struct{}),
+		release: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+
+	pid, exited, adopted := p.adopt()
+	if !adopted {
+		var err error
+		if pid, exited, err = p.launch(); err != nil {
+			return nil, err
+		}
+	}
+	p.state, p.pid = Running, pid
+	if adopted {
+		p.emit(Event{Kind: EventAdopted, PID: pid})
+	} else {
+		p.emit(Event{Kind: EventStarted, PID: pid})
+	}
+	go p.supervise(exited)
+	return p, nil
+}
+
+// ReadPIDFile returns the path and arguments recorded in a pid file, so an
+// adapter can rebuild the same Spec (for example, reuse the same port) and
+// have Start adopt the running process.
+func ReadPIDFile(path string) (procPath string, args []string, err error) {
+	pf, err := readPIDFile(path)
+	if err != nil {
+		return "", nil, err
+	}
+	return pf.Path, pf.Args, nil
+}
+
+// State reports the current state.
+func (p *Process) State() State {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.state
+}
+
+// PID reports the pid of the current or last process.
+func (p *Process) PID() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pid
+}
+
+// Done is closed when supervision ends: after Stop, Detach, or the crash that
+// marks the process failed.
+func (p *Process) Done() <-chan struct{} { return p.done }
+
+// Stop stops the process with SIGTERM, then SIGKILL after StopTimeout, waits
+// for it to exit and removes the pid file. Stopping a failed, stopped or
+// detached process does nothing.
+func (p *Process) Stop() {
+	p.stopOnce.Do(func() { close(p.quit) })
+	<-p.done
+}
+
+// Detach ends supervision and leaves the process running with its pid file in
+// place, for a later Start to adopt. Tender calls it when it exits for an
+// update or restart.
+func (p *Process) Detach() {
+	p.stopOnce.Do(func() { close(p.release) })
+	<-p.done
+}
+
+func (p *Process) supervise(exited <-chan error) {
+	defer close(p.done)
+	for {
+		startedAt := time.Now()
+		select {
+		case err := <-exited:
+			p.mu.Lock()
+			if time.Since(startedAt) >= p.opts.StableAfter {
+				p.crashes = 0
+			}
+			p.crashes++
+			crashes, pid := p.crashes, p.pid
+			p.mu.Unlock()
+			p.emit(Event{Kind: EventCrashed, PID: pid, Crashes: crashes, Err: err})
+			if crashes >= p.opts.MaxCrashes {
+				p.finish(Failed, Event{Kind: EventFailed, PID: pid, Crashes: crashes, Err: err})
+				return
+			}
+			p.setState(Restarting)
+			backoff := min(p.opts.BaseBackoff<<(crashes-1), p.opts.MaxBackoff)
+			select {
+			case <-time.After(backoff):
+			case <-p.quit:
+				p.finish(Stopped, Event{Kind: EventStopped, PID: pid})
+				return
+			case <-p.release:
+				p.setState(Detached)
+				return
+			}
+			newPID, ch, err := p.launch()
+			if err != nil {
+				// A process that cannot start counts as a crash.
+				failed := make(chan error, 1)
+				failed <- err
+				exited = failed
+				continue
+			}
+			exited = ch
+			p.mu.Lock()
+			p.state, p.pid = Running, newPID
+			p.mu.Unlock()
+			p.emit(Event{Kind: EventStarted, PID: newPID})
+
+		case <-p.quit:
+			pid := p.PID()
+			signal(pid, syscall.SIGTERM)
+			select {
+			case <-exited:
+			case <-time.After(p.opts.StopTimeout):
+				signal(pid, syscall.SIGKILL)
+				<-exited
+			}
+			p.finish(Stopped, Event{Kind: EventStopped, PID: pid})
+			return
+
+		case <-p.release:
+			p.setState(Detached)
+			return
+		}
+	}
+}
+
+func (p *Process) finish(s State, e Event) {
+	os.Remove(p.spec.PIDFile)
+	p.setState(s)
+	p.emit(e)
+}
+
+func (p *Process) setState(s State) {
+	p.mu.Lock()
+	p.state = s
+	p.mu.Unlock()
+}
+
+func (p *Process) emit(e Event) {
+	if p.opts.OnEvent != nil {
+		p.opts.OnEvent(e)
+	}
+}
+
+// launch starts a new process as its own process group leader, so signals
+// sent to Tender's group do not reach it, and records it in the pid file.
+func (p *Process) launch() (int, <-chan error, error) {
+	logf, err := os.OpenFile(p.spec.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer logf.Close()
+	cmd := exec.Command(p.spec.Path, p.spec.Args...)
+	cmd.Env = p.spec.Env
+	cmd.Dir = p.spec.Dir
+	cmd.Stdout = logf
+	cmd.Stderr = logf
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return 0, nil, fmt.Errorf("start %s: %w", p.spec.Path, err)
+	}
+	pid := cmd.Process.Pid
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	// An empty start time (the process already exited) only means a later
+	// Start will not adopt it.
+	start, _ := startTime(pid)
+	if err := writePIDFile(p.spec.PIDFile, pidFile{PID: pid, Start: start, Path: p.spec.Path, Args: p.spec.Args}); err != nil {
+		signal(pid, syscall.SIGKILL)
+		<-exited
+		return 0, nil, err
+	}
+	return pid, exited, nil
+}
+
+// adopt checks the pid file for a process this Spec already started. It
+// returns ok=false when there is none to adopt; a recorded process with other
+// arguments is stopped so the caller can start the new one.
+func (p *Process) adopt() (pid int, exited <-chan error, ok bool) {
+	pf, err := readPIDFile(p.spec.PIDFile)
+	if err != nil || pf.PID <= 0 || pf.Start == "" {
+		return 0, nil, false
+	}
+	if start, err := startTime(pf.PID); err != nil || start != pf.Start {
+		return 0, nil, false // gone, or the pid now belongs to another process
+	}
+	ch := watch(pf.PID, pf.Start, p.release)
+	if pf.Path == p.spec.Path && slices.Equal(pf.Args, p.spec.Args) {
+		return pf.PID, ch, true
+	}
+	signal(pf.PID, syscall.SIGTERM)
+	select {
+	case <-ch:
+	case <-time.After(p.opts.StopTimeout):
+		signal(pf.PID, syscall.SIGKILL)
+		<-ch
+	}
+	os.Remove(p.spec.PIDFile)
+	return 0, nil, false
+}
+
+// watch reports when an adopted process, which is not Tender's child and so
+// cannot be waited for, has exited. It stops watching when release closes.
+func watch(pid int, start string, release <-chan struct{}) <-chan error {
+	exited := make(chan error, 1)
+	go func() {
+		t := time.NewTicker(200 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-release:
+				return
+			case <-t.C:
+				if s, err := startTime(pid); err != nil || s != start {
+					exited <- fmt.Errorf("adopted process %d exited", pid)
+					return
+				}
+			}
+		}
+	}()
+	return exited
+}
+
+// signal sends sig to the process group the process leads, falling back to
+// the process alone if it is not a group leader.
+func signal(pid int, sig syscall.Signal) {
+	if pid <= 0 {
+		return
+	}
+	if err := syscall.Kill(-pid, sig); err != nil {
+		syscall.Kill(pid, sig)
+	}
+}
+
+// startTime returns the process start time from ps, which reads the same on
+// Linux and macOS. It fails when the process does not exist or is a zombie
+// waiting to be reaped.
+func startTime(pid int) (string, error) {
+	cmd := exec.Command("ps", "-o", "stat=", "-o", "lstart=", "-p", fmt.Sprint(pid))
+	cmd.Env = []string{"LC_ALL=C", "TZ=UTC", "PATH=/bin:/usr/bin"}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("process %d not found", pid)
+	}
+	stat, start, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
+	if strings.HasPrefix(stat, "Z") {
+		return "", fmt.Errorf("process %d exited", pid)
+	}
+	return strings.TrimSpace(start), nil
+}
+
+func readPIDFile(path string) (pidFile, error) {
+	var pf pidFile
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return pf, err
+	}
+	if err := json.Unmarshal(b, &pf); err != nil {
+		return pf, fmt.Errorf("pid file %s: %w", path, err)
+	}
+	return pf, nil
+}
+
+func writePIDFile(path string, pf pidFile) error {
+	b, err := json.Marshal(pf)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}

@@ -1,0 +1,160 @@
+package download
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func testFile() ([]byte, string) {
+	data := make([]byte, 300_000)
+	for i := range data {
+		data[i] = byte(i*7 + i/251)
+	}
+	sum := sha256.Sum256(data)
+	return data, hex.EncodeToString(sum[:])
+}
+
+// server serves data with Range support, or ignores Range when noRange is set,
+// and records the Range header and body bytes of each request.
+type server struct {
+	*httptest.Server
+	mu      sync.Mutex
+	ranges  []string
+	written int64
+}
+
+func newServer(t *testing.T, data []byte, noRange bool) *server {
+	s := &server{}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.ranges = append(s.ranges, r.Header.Get("Range"))
+		s.mu.Unlock()
+		if noRange {
+			r.Header.Del("Range")
+		}
+		cw := &countingWriter{ResponseWriter: w, s: s}
+		http.ServeContent(cw, r, "model.gguf", time.Time{}, bytes.NewReader(data))
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+type countingWriter struct {
+	http.ResponseWriter
+	s *server
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.s.mu.Lock()
+	w.s.written += int64(len(p))
+	w.s.mu.Unlock()
+	return w.ResponseWriter.Write(p)
+}
+
+func TestFetchResumesPartialFile(t *testing.T) {
+	data, sum := testFile()
+	srv := newServer(t, data, false)
+	dest := filepath.Join(t.TempDir(), "m.gguf")
+	const have = 123_457
+	if err := os.WriteFile(dest+".part", data[:have], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var lastDone, lastTotal int64
+	err := Fetch(context.Background(), nil, srv.URL, dest, sum, func(done, total int64) { lastDone, lastTotal = done, total })
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(dest)
+	if !bytes.Equal(got, data) {
+		t.Fatalf("dest has %d bytes and differs from the source", len(got))
+	}
+	if srv.ranges[0] != "bytes=123457-" || srv.written != int64(len(data)-have) {
+		t.Fatalf("server saw Range %q and sent %d bytes; want a resume that sends %d", srv.ranges[0], srv.written, len(data)-have)
+	}
+	if lastDone != int64(len(data)) || lastTotal != int64(len(data)) {
+		t.Fatalf("last progress %d/%d, want %d/%d", lastDone, lastTotal, len(data), len(data))
+	}
+	if _, err := os.Stat(dest + ".part"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("part file left behind: %v", err)
+	}
+
+	// A second call finds the verified file and downloads nothing.
+	if err := Fetch(context.Background(), nil, srv.URL, dest, sum, nil); err != nil || len(srv.ranges) != 1 {
+		t.Fatalf("second Fetch: err %v, %d requests", err, len(srv.ranges))
+	}
+}
+
+func TestFetchRestartsWhenServerIgnoresRange(t *testing.T) {
+	data, sum := testFile()
+	srv := newServer(t, data, true)
+	dest := filepath.Join(t.TempDir(), "m.gguf")
+	// A stale part file whose bytes are wrong: a resume would keep them.
+	if err := os.WriteFile(dest+".part", bytes.Repeat([]byte{0xff}, 1000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Fetch(context.Background(), nil, srv.URL, dest, sum, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
+		t.Fatal("dest differs from the source")
+	}
+}
+
+func TestFetchCompletePartFileOnlyNeedsVerifying(t *testing.T) {
+	data, sum := testFile()
+	srv := newServer(t, data, false)
+	dest := filepath.Join(t.TempDir(), "m.gguf")
+	if err := os.WriteFile(dest+".part", data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Fetch(context.Background(), nil, srv.URL, dest, sum, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) || srv.ranges[0] != "bytes=300000-" {
+		t.Fatalf("dest correct: %v, Range %q", bytes.Equal(got, data), srv.ranges[0])
+	}
+}
+
+func TestFetchRejectsChecksumMismatch(t *testing.T) {
+	data, _ := testFile()
+	srv := newServer(t, data, false)
+	dest := filepath.Join(t.TempDir(), "m.gguf")
+	other := sha256.Sum256([]byte("something else"))
+	err := Fetch(context.Background(), nil, srv.URL, dest, hex.EncodeToString(other[:]), nil)
+	if !errors.Is(err, ErrChecksum) {
+		t.Fatalf("got %v, want ErrChecksum", err)
+	}
+	for _, p := range []string{dest, dest + ".part"} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s exists after a checksum mismatch", p)
+		}
+	}
+}
+
+func TestFetchChecksFreeSpaceBeforeWriting(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "4611686018427387904") // 4 EiB
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	dest := filepath.Join(t.TempDir(), "huge.gguf")
+	_, sum := testFile()
+	err := Fetch(context.Background(), nil, srv.URL, dest, sum, nil)
+	if !errors.Is(err, ErrNoSpace) {
+		t.Fatalf("got %v, want ErrNoSpace", err)
+	}
+	if fi, err := os.Stat(dest + ".part"); err != nil || fi.Size() != 0 {
+		t.Fatalf("part file should exist and be empty: %v", err)
+	}
+}
