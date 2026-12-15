@@ -1,0 +1,28 @@
+# Tender
+
+Tender is the Go node client for Roundhouse. Read `docs/` for the plan; `docs/build-phases.md` says when each phase is done.
+
+## Layout
+
+| Path | Owns |
+| --- | --- |
+| `api/openapi.yaml` | The contract with Roundhouse, including the signing and token formats |
+| `internal/contract` | Go types for the contract. Change them together with `api/openapi.yaml` |
+| `internal/identity` | Node key pair and control-call signing |
+| `internal/control` | Client for enroll, heartbeat, placement and events |
+| `internal/mockroundhouse`, `cmd/mock-roundhouse` | The mock Roundhouse that tests run against |
+| `internal/proxy` | Inference proxy: token check, streaming pass-through, queue depth, `no-store` |
+| `internal/runtime` | The `Adapter` interface; one subpackage per runtime (`llamacpp`, `vllm`, `mlx`) |
+| `internal/download` | Resumable, checksum-verified downloads from the model cache |
+| `internal/placement` | The reconcile loop |
+| `internal/config`, `internal/state` | Config file and the local state file |
+| `internal/service` | systemd and launchd install |
+| `cmd/tender` | The command line |
+| `docs/spikes/` | Phase 0 findings, one file per spike |
+
+## Rules
+
+- Standard library first. Add a dependency only when it removes real work, such as YAML parsing or OpenAPI validation.
+- Never log prompt or response content. Log lifecycle events only.
+- Runtimes listen on 127.0.0.1 only; the proxy is the one network port.
+- Run `gofmt -l .`, `go vet ./...` and `go test ./...` before committing.

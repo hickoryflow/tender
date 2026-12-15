@@ -1,0 +1,148 @@
+// Package contract holds the Go types for api/openapi.yaml, the interface
+// between Tender and Roundhouse. Change the OpenAPI file and these types together.
+package contract
+
+import "time"
+
+// ContractVersion is the version of api/openapi.yaml these types match.
+const ContractVersion = "0.1.0"
+
+// Control-call signature headers. See the description in api/openapi.yaml.
+const (
+	HeaderNode      = "X-Tender-Node"
+	HeaderTimestamp = "X-Tender-Timestamp"
+	HeaderSignature = "X-Tender-Signature"
+)
+
+type RuntimeName string
+
+const (
+	LlamaCpp RuntimeName = "llamacpp"
+	VLLM     RuntimeName = "vllm"
+	MLX      RuntimeName = "mlx"
+)
+
+type EnrollRequest struct {
+	Token         string `json:"token"`
+	PublicKey     string `json:"public_key"`
+	Hostname      string `json:"hostname"`
+	TenderVersion string `json:"tender_version"`
+}
+
+type EnrollResponse struct {
+	NodeID              string `json:"node_id"`
+	RoundhousePublicKey string `json:"roundhouse_public_key"`
+}
+
+type Heartbeat struct {
+	TenderVersion    string          `json:"tender_version"`
+	Hardware         Hardware        `json:"hardware"`
+	Runtimes         []RuntimeStatus `json:"runtimes"`
+	ModelsOnDisk     []string        `json:"models_on_disk"`
+	ModelsLoaded     []LoadedModel   `json:"models_loaded"`
+	QueueDepth       int             `json:"queue_depth"`
+	PlacementVersion int64           `json:"placement_version"`
+	Draining         bool            `json:"draining,omitempty"`
+}
+
+type Hardware struct {
+	OS            string `json:"os"`
+	WSL           bool   `json:"wsl,omitempty"`
+	Accelerator   string `json:"accelerator"`
+	MemoryTotalMB int64  `json:"memory_total_mb"`
+	MemoryFreeMB  int64  `json:"memory_free_mb"`
+	DiskFreeMB    int64  `json:"disk_free_mb,omitempty"`
+}
+
+type RuntimeStatus struct {
+	Name    RuntimeName `json:"name"`
+	Version string      `json:"version"`
+	Healthy bool        `json:"healthy"`
+}
+
+type ModelState string
+
+const (
+	StateLoading  ModelState = "loading"
+	StateReady    ModelState = "ready"
+	StateDraining ModelState = "draining"
+	StateFailed   ModelState = "failed"
+)
+
+type LoadedModel struct {
+	Model           string      `json:"model"`
+	Runtime         RuntimeName `json:"runtime"`
+	Context         int         `json:"context"`
+	TokensPerSecond float64     `json:"tokens_per_second"`
+	State           ModelState  `json:"state,omitempty"`
+}
+
+type HeartbeatReply struct {
+	PlacementVersion    int64         `json:"placement_version"`
+	TenderVersionWanted string        `json:"tender_version_wanted,omitempty"`
+	TenderUpdate        *TenderUpdate `json:"tender_update,omitempty"`
+}
+
+type TenderUpdate struct {
+	Source    string `json:"source"`
+	SHA256    string `json:"sha256"`
+	Signature string `json:"signature"`
+}
+
+type Placement struct {
+	Version int64         `json:"version"`
+	Models  []PlacedModel `json:"models"`
+}
+
+type PlacedModel struct {
+	Model          string      `json:"model"`
+	Runtime        RuntimeName `json:"runtime"`
+	RuntimeVersion string      `json:"runtime_version"`
+	RuntimeSource  string      `json:"runtime_source,omitempty"`
+	Source         string      `json:"source"`
+	SHA256         string      `json:"sha256"`
+	SizeMB         int64       `json:"size_mb,omitempty"`
+	Context        int         `json:"context"`
+	MemoryMB       int64       `json:"memory_mb"`
+}
+
+type EventType string
+
+const (
+	EventDownloadProgress  EventType = "download_progress"
+	EventRuntimeInstalled  EventType = "runtime_installed"
+	EventLoaded            EventType = "loaded"
+	EventReady             EventType = "ready"
+	EventDraining          EventType = "draining"
+	EventUnloaded          EventType = "unloaded"
+	EventFailed            EventType = "failed"
+	EventPlacementRejected EventType = "placement_rejected"
+	EventPlacementApplied  EventType = "placement_applied"
+)
+
+type Event struct {
+	Type             EventType   `json:"type"`
+	At               time.Time   `json:"at"`
+	Model            string      `json:"model,omitempty"`
+	Runtime          RuntimeName `json:"runtime,omitempty"`
+	PlacementVersion int64       `json:"placement_version,omitempty"`
+	BytesDone        int64       `json:"bytes_done,omitempty"`
+	BytesTotal       int64       `json:"bytes_total,omitempty"`
+	TokensPerSecond  float64     `json:"tokens_per_second,omitempty"`
+	Detail           string      `json:"detail,omitempty"`
+}
+
+type EventBatch struct {
+	Events []Event `json:"events"`
+}
+
+// InferenceClaims are the claims of the Roundhouse-signed JWT on inference calls.
+type InferenceClaims struct {
+	Issuer   string `json:"iss"`
+	Audience string `json:"aud"`
+	Expires  int64  `json:"exp"`
+	IssuedAt int64  `json:"iat"`
+	ID       string `json:"jti"`
+	Model    string `json:"model"`
+	NoStore  bool   `json:"no_store,omitempty"`
+}

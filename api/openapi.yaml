@@ -1,0 +1,279 @@
+openapi: 3.1.0
+info:
+  title: Tender and Roundhouse contract
+  version: 0.1.0
+  description: |
+    The whole interface between Tender (the node client) and Roundhouse.
+    Both repositories copy this file. Roundhouse accepts the current and the
+    previous contract version.
+
+    Control calls (/api/nodes/...) go from Tender to Roundhouse. Every control
+    call except enroll is signed with the node's Ed25519 private key:
+
+      X-Tender-Node:      node ID from enrollment
+      X-Tender-Timestamp: Unix seconds; Roundhouse rejects a skew over 60 seconds
+      X-Tender-Signature: base64 (standard, padded) Ed25519 signature over
+                          METHOD + "\n" + PATH + "\n" + TIMESTAMP + "\n" + hex(sha256(body))
+                          PATH is the request path without query string.
+
+    Inference calls (/v1/...) go from Roundhouse to Tender's proxy and carry
+    `Authorization: Bearer <JWT>`. The JWT is signed by Roundhouse with EdDSA
+    (Ed25519) using the key returned at enrollment, and has the claims:
+      iss: "roundhouse"
+      aud: the node ID
+      exp: at most 120 seconds after iat
+      iat, jti
+      model: the model the request is for
+      no_store: true for a zero-retention request
+    The proxy refuses a missing, expired, wrong-audience or badly signed token
+    with 401, and never logs or caches prompt or response content.
+servers:
+  - url: https://roundhouse.internal
+paths:
+  /api/nodes/enroll:
+    post:
+      operationId: enroll
+      summary: Exchange a one-time join token for a node identity
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EnrollRequest'}
+      responses:
+        '201':
+          description: Enrolled
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EnrollResponse'}
+        '401': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+  /api/nodes/{id}/heartbeat:
+    post:
+      operationId: heartbeat
+      summary: Report capability and state, every 10 seconds
+      security: [{nodeSignature: []}]
+      parameters: [{$ref: '#/components/parameters/NodeID'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Heartbeat'}
+      responses:
+        '200':
+          description: Accepted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HeartbeatReply'}
+        '401': {$ref: '#/components/responses/Error'}
+  /api/nodes/{id}/placement:
+    get:
+      operationId: getPlacement
+      summary: Fetch the desired state
+      security: [{nodeSignature: []}]
+      parameters: [{$ref: '#/components/parameters/NodeID'}]
+      responses:
+        '200':
+          description: Current placement
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Placement'}
+        '401': {$ref: '#/components/responses/Error'}
+  /api/nodes/{id}/events:
+    post:
+      operationId: postEvents
+      summary: Report download progress and each load, unload, drain, rejection or failure
+      security: [{nodeSignature: []}]
+      parameters: [{$ref: '#/components/parameters/NodeID'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [events]
+              additionalProperties: false
+              properties:
+                events:
+                  type: array
+                  minItems: 1
+                  items: {$ref: '#/components/schemas/Event'}
+      responses:
+        '202': {description: Accepted}
+        '401': {$ref: '#/components/responses/Error'}
+  /v1/chat/completions:
+    post:
+      operationId: chatCompletions
+      summary: OpenAI chat completions, passed through to the runtime (served by Tender's proxy)
+      security: [{inferenceToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [model], properties: {model: {type: string}, stream: {type: boolean}}}
+      responses:
+        '200': {description: The runtime's reply, streamed as text/event-stream when stream is true}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/embeddings:
+    post:
+      operationId: embeddings
+      summary: OpenAI embeddings, passed through to the runtime (served by Tender's proxy)
+      security: [{inferenceToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [model], properties: {model: {type: string}}}
+      responses:
+        '200': {description: The runtime's reply}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    nodeSignature:
+      type: apiKey
+      in: header
+      name: X-Tender-Signature
+      description: Ed25519 request signature; see the description at the top.
+    inferenceToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    NodeID:
+      name: id
+      in: path
+      required: true
+      schema: {type: string}
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: {type: string}
+  schemas:
+    EnrollRequest:
+      type: object
+      required: [token, public_key, hostname, tender_version]
+      additionalProperties: false
+      properties:
+        token: {type: string, description: One-time join token from the admin console}
+        public_key: {type: string, description: The node's Ed25519 public key, base64}
+        hostname: {type: string}
+        tender_version: {type: string}
+    EnrollResponse:
+      type: object
+      required: [node_id, roundhouse_public_key]
+      additionalProperties: false
+      properties:
+        node_id: {type: string}
+        roundhouse_public_key: {type: string, description: Ed25519 key that signs inference tokens, base64}
+    Heartbeat:
+      type: object
+      required: [tender_version, hardware, runtimes, models_on_disk, models_loaded, queue_depth, placement_version]
+      additionalProperties: false
+      properties:
+        tender_version: {type: string}
+        hardware:
+          type: object
+          required: [os, accelerator, memory_total_mb, memory_free_mb]
+          additionalProperties: false
+          properties:
+            os: {type: string, enum: [linux, darwin]}
+            wsl: {type: boolean}
+            accelerator: {type: string, enum: [none, nvidia, apple]}
+            memory_total_mb: {type: integer, minimum: 0}
+            memory_free_mb: {type: integer, minimum: 0}
+            disk_free_mb: {type: integer, minimum: 0}
+        runtimes:
+          type: array
+          items:
+            type: object
+            required: [name, version, healthy]
+            additionalProperties: false
+            properties:
+              name: {$ref: '#/components/schemas/RuntimeName'}
+              version: {type: string}
+              healthy: {type: boolean}
+        models_on_disk:
+          type: array
+          items: {type: string}
+        models_loaded:
+          type: array
+          items:
+            type: object
+            required: [model, runtime, context, tokens_per_second]
+            additionalProperties: false
+            properties:
+              model: {type: string}
+              runtime: {$ref: '#/components/schemas/RuntimeName'}
+              context: {type: integer, minimum: 0}
+              tokens_per_second: {type: number, minimum: 0}
+              state: {type: string, enum: [loading, ready, draining, failed]}
+        queue_depth: {type: integer, minimum: 0}
+        placement_version: {type: integer, minimum: 0, description: The placement version the node has applied}
+        draining: {type: boolean, description: True after `tender drain`}
+    HeartbeatReply:
+      type: object
+      required: [placement_version]
+      additionalProperties: false
+      properties:
+        placement_version: {type: integer, minimum: 0, description: The current desired placement version}
+        tender_version_wanted: {type: string, description: Present when an admin has set an update for this node}
+        tender_update:
+          type: object
+          description: Where to fetch the wanted Tender binary, present with tender_version_wanted
+          required: [source, sha256, signature]
+          additionalProperties: false
+          properties:
+            source: {type: string, format: uri}
+            sha256: {type: string}
+            signature: {type: string, description: Ed25519 release-key signature over the binary, base64}
+    Placement:
+      type: object
+      required: [version, models]
+      additionalProperties: false
+      properties:
+        version: {type: integer, minimum: 0}
+        models:
+          type: array
+          items: {$ref: '#/components/schemas/PlacedModel'}
+    PlacedModel:
+      type: object
+      required: [model, runtime, runtime_version, source, sha256, context, memory_mb]
+      additionalProperties: false
+      properties:
+        model: {type: string}
+        runtime: {$ref: '#/components/schemas/RuntimeName'}
+        runtime_version: {type: string}
+        runtime_source: {type: string, format: uri, description: Signed cache link to the runtime package, when the node must install it}
+        source: {type: string, format: uri, description: Short-lived signed link into Roundhouse's model cache}
+        sha256: {type: string}
+        size_mb: {type: integer, minimum: 0}
+        context: {type: integer, minimum: 0}
+        memory_mb: {type: integer, minimum: 0}
+    Event:
+      type: object
+      required: [type, at]
+      additionalProperties: false
+      properties:
+        type:
+          type: string
+          enum: [download_progress, runtime_installed, loaded, ready, draining, unloaded, failed, placement_rejected, placement_applied]
+        at: {type: string, format: date-time}
+        model: {type: string}
+        runtime: {$ref: '#/components/schemas/RuntimeName'}
+        placement_version: {type: integer, minimum: 0}
+        bytes_done: {type: integer, minimum: 0}
+        bytes_total: {type: integer, minimum: 0}
+        tokens_per_second: {type: number, minimum: 0}
+        detail: {type: string, description: Human-readable reason, shown in the admin console}
+    RuntimeName:
+      type: string
+      enum: [llamacpp, vllm, mlx]
