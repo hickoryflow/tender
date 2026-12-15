@@ -243,7 +243,8 @@ func (l *Loop) Restore(ctx context.Context) error {
 }
 
 // UnloadAll drains and unloads every model and ignores later placements, for
-// `tender leave`.
+// `tender drain` and `tender leave`. The saved placement stays in the state
+// file, so Reopen can bring it back.
 func (l *Loop) UnloadAll(ctx context.Context) error {
 	l.busy.Lock()
 	defer l.busy.Unlock()
@@ -261,6 +262,16 @@ func (l *Loop) UnloadAll(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// Reopen undoes UnloadAll: it takes placements again and brings back the
+// saved one. A placement ignored while closed was never handled, so the next
+// heartbeat fetches it.
+func (l *Loop) Reopen(ctx context.Context) error {
+	l.mu.Lock()
+	l.closed = false
+	l.mu.Unlock()
+	return l.Restore(ctx)
 }
 
 func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) error {

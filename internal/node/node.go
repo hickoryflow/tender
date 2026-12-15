@@ -510,18 +510,27 @@ func (n *Node) statusHandler() http.Handler {
 // controlHandler serves the root-only control socket:
 //
 //	GET  /status   -> Status
-//	POST /drain    stop taking new requests
-//	POST /undrain  take requests again
+//	POST /drain    stop taking new requests, then unload every model to free memory
+//	POST /undrain  load the saved placement again and take requests
 //	POST /unload   drain and unload every model and ignore later placements (tender leave)
 func (n *Node) controlHandler() http.Handler {
 	m := http.NewServeMux()
 	m.Handle("GET /status", n.statusHandler())
 	m.HandleFunc("POST /drain", func(w http.ResponseWriter, r *http.Request) {
 		n.proxy.Drain()
-		n.log.Info("node: draining")
+		n.log.Info("node: draining and unloading every model")
+		if err := n.loop.UnloadAll(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	m.HandleFunc("POST /undrain", func(w http.ResponseWriter, r *http.Request) {
+		n.log.Info("node: loading the placement again")
+		if err := n.loop.Reopen(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		n.proxy.Resume()
 		n.log.Info("node: taking requests again")
 		w.WriteHeader(http.StatusNoContent)

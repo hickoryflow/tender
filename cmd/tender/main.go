@@ -339,15 +339,17 @@ func logs(args []string) error {
 }
 
 func drain(args []string) error {
-	if err := controlCall("/drain", 10*time.Second); err != nil {
+	fmt.Println("Finishing running requests and unloading models...")
+	if err := controlCall("/drain", 10*time.Minute); err != nil {
 		return err
 	}
-	fmt.Println("Draining: running requests finish and no new ones start. Run tender undrain to take work again.")
+	fmt.Println("Drained: no models are loaded and no new requests start. Run tender undrain to take work again.")
 	return nil
 }
 
 func undrain(args []string) error {
-	if err := controlCall("/undrain", 10*time.Second); err != nil {
+	fmt.Println("Loading models again; this can take a few minutes...")
+	if err := controlCall("/undrain", 30*time.Minute); err != nil {
 		return err
 	}
 	fmt.Println("Taking requests again.")

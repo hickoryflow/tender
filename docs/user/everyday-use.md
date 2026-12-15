@@ -5,8 +5,8 @@ Most of the time you can forget Tender is there. These are the few things you mi
 | To do this | Type |
 | --- | --- |
 | See if the computer is connected and which models it is running | `tender status` |
-| Free up the computer for something else, such as gaming or a big job. Tender finishes what it's doing and takes no new work | `sudo tender drain` |
-| Let the computer take work again | `sudo tender undrain` |
+| Free up the computer for something else, such as gaming or a big job. Tender finishes what it's doing, takes no new work and closes its models so the memory is yours again | `sudo tender drain` |
+| Let the computer take work again. Starting the models can take a few minutes | `sudo tender undrain` |
 | See what Tender has been doing, for example to send to your admin | `tender logs` |
 | Remove the computer from Roundhouse for good | `sudo tender leave` |
 
