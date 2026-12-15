@@ -230,7 +230,7 @@ func TestCrashOutageAndUpdate(t *testing.T) {
 	bin := filepath.Join(dir, "tender")
 	os.WriteFile(bin, []byte("old"), 0o755)
 	upd := &update.Updater{Key: releaseKey.Public().(ed25519.PublicKey), Binary: bin, Dir: dir, Version: "0.0.0-test",
-		Spawn: func(string) error { return nil }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		Watch: func(string) error { return nil }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
 	fake := runtimetest.New(contract.LlamaCpp)
 	defer fake.Close()

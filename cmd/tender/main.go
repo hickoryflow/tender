@@ -429,8 +429,10 @@ func leave(args []string) error {
 		}
 	}
 
-	if err := mgr.Uninstall(service.DefaultName); err != nil {
-		return err
+	for _, name := range []string{service.DefaultName, watchdogService} {
+		if err := mgr.Uninstall(name); err != nil {
+			return err
+		}
 	}
 	// update.json and the previous binary would let a later Tender roll back.
 	for _, f := range []string{cfg.KeyFile(), cfg.StateFile, update.MarkerPath(filepath.Dir(cfg.StateFile))} {
@@ -511,6 +513,8 @@ func run(args []string) error {
 				Dir:     filepath.Dir(cfg.StateFile),
 				Version: version,
 				Logger:  logger,
+				Watch:   watchService,
+				Unwatch: unwatchService,
 			}
 		}
 	}
@@ -526,9 +530,35 @@ func run(args []string) error {
 	return n.Run(ctx)
 }
 
+// watchdogService names the service that runs the update watchdog during a
+// probation. Being a service, it starts again at boot, so a new binary that
+// crashes at once is still rolled back after a reboot.
+const watchdogService = service.DefaultName + "-update-watchdog"
+
+func watchService(previous string) error {
+	mgr, err := service.New()
+	if err != nil {
+		return err
+	}
+	spec := service.Spec{Name: watchdogService, Program: previous, Args: []string{update.WatchdogCommand},
+		Env: map[string]string{config.EnvPath: config.DefaultPath()}}
+	if err := mgr.Install(spec); err != nil {
+		return err
+	}
+	return mgr.Start(watchdogService)
+}
+
+func unwatchService() error {
+	mgr, err := service.New()
+	if err != nil {
+		return err
+	}
+	return mgr.Uninstall(watchdogService)
+}
+
 // watchdog runs from the previous binary during an update's probation and
 // rolls the update back when the new binary sends no healthy heartbeat in
-// time. The updating Tender starts it; see internal/update.
+// time. The updating Tender installs it as its own service; see internal/update.
 func watchdog(args []string) error {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	cfg, err := config.Load(config.DefaultPath())

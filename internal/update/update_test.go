@@ -50,12 +50,13 @@ func TestUpdateSignatureAndRollback(t *testing.T) {
 	if err := os.WriteFile(bin, []byte("#!old tender 1.0"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	spawned := 0
+	spawned, unwatched := 0, 0
 	newUpdater := func(version string) *Updater {
 		return &Updater{
 			Key: key.Public().(ed25519.PublicKey), Binary: bin, Dir: dir, Version: version,
 			Probation: 50 * time.Millisecond,
-			Spawn:     func(string) error { spawned++; return nil },
+			Watch:     func(string) error { spawned++; return nil },
+			Unwatch:   func() error { unwatched++; return nil },
 			Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 		}
 	}
@@ -117,7 +118,11 @@ func TestUpdateSignatureAndRollback(t *testing.T) {
 	if err := back.Install(path, "2.1"); err != nil {
 		t.Fatal(err)
 	}
+	unwatched = 0
 	newUpdater("2.1").Healthy()
+	if unwatched != 1 {
+		t.Fatalf("Healthy removed the watchdog service %d times, want 1", unwatched)
+	}
 	time.Sleep(100 * time.Millisecond) // past the probation
 	if err := Watchdog(dir, func() error { restarts++; return nil }, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
 		t.Fatal(err)

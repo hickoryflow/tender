@@ -8,19 +8,22 @@
 //     SHA-256, and verifies its Ed25519 signature with the release key built
 //     into the running binary. Roundhouse cannot sign releases.
 //  2. Install copies the running binary to <binary>.previous, writes a marker
-//     file that says an update is on probation, moves the new binary into
-//     place, and starts the watchdog from the previous binary. The caller then
+//     file that says an update is on probation, installs the watchdog from the
+//     previous binary as its own service, and moves the new binary into
+//     place. The caller then
 //     exits so the service manager starts the new binary, which adopts the
 //     running runtimes.
 //  3. The new binary calls Healthy after its first heartbeat Roundhouse
-//     accepts, which ends the probation.
+//     accepts, which ends the probation and removes the watchdog service.
 //  4. If the probation is still open after Deadline, Watchdog moves the
 //     previous binary back and restarts the service. The previous binary then
 //     reports the rollback and refuses that version until Roundhouse wants
 //     another one.
 //
-// The watchdog runs as its own process so it also rolls back a new binary
-// that crashes before it can do anything.
+// The watchdog is a service of its own, started by systemd or launchd at boot
+// until the probation ends, so it rolls back a new binary that crashes before
+// any of its code runs, even across a reboot. Its deadline is fixed at
+// install, so after a late reboot it rolls back at once.
 package update
 
 import (
@@ -33,7 +36,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -89,9 +91,11 @@ type Updater struct {
 	Version string // the running version
 	HTTP    *http.Client
 	Logger  *slog.Logger
-	// Spawn starts the watchdog from the previous binary. Default: run it
-	// with WatchdogCommand as its own process group, so it outlives Tender.
-	Spawn func(previous string) error
+	// Watch installs and starts the watchdog service, which runs previous
+	// with WatchdogCommand. Unwatch removes it. Without Watch nothing can roll
+	// the update back, so Install refuses to run.
+	Watch   func(previous string) error
+	Unwatch func() error
 	// Probation is how long the new binary has to prove itself. Default Deadline.
 	Probation time.Duration
 
@@ -111,25 +115,21 @@ func (u *Updater) log() *slog.Logger {
 	return u.Logger
 }
 
-// Resume runs once at start. On a binary on probation it makes sure a
-// watchdog is running, as after a reboot during the probation. On the
-// previous binary after a rollback it returns the event that reports it, once.
+// Resume runs once at start. Outside a probation it removes a leftover
+// watchdog service. On the previous binary after a rollback it returns the
+// event that reports it, once.
 func (u *Updater) Resume() []contract.Event {
 	m, err := ReadMarker(u.Dir)
 	if err != nil {
+		u.unwatch()
 		return nil
 	}
 	// The binary that started the update is told apart by version, since a
 	// release may report a version other than the one Roundhouse named.
 	if m.State == Pending && m.From != u.Version {
-		if locked(u.Dir) {
-			return nil // the watchdog from the update is still running
-		}
-		if err := u.spawn(m.Previous); err != nil {
-			u.log().Error("update: starting the rollback watchdog", "error", err)
-		}
-		return nil
+		return nil // on probation; the watchdog service is running
 	}
+	u.unwatch()
 	if m.State == Pending {
 		// The previous binary is running again while the update is open: the
 		// rollback put it back but stopped before it updated the marker.
@@ -187,6 +187,9 @@ func (u *Updater) Fetch(ctx context.Context, version string, upd contract.Tender
 // watchdog. The caller then exits so the service manager starts the new binary.
 func (u *Updater) Install(path, version string) error {
 	previous := u.Binary + ".previous"
+	if u.Watch == nil {
+		return errors.New("update: no rollback watchdog is configured")
+	}
 	if err := copyFile(u.Binary, previous); err != nil {
 		return fmt.Errorf("update: keeping the previous binary: %w", err)
 	}
@@ -199,15 +202,17 @@ func (u *Updater) Install(path, version string) error {
 	if err := writeMarker(u.Dir, m); err != nil {
 		return err
 	}
+	if err := u.Watch(previous); err != nil {
+		os.Remove(u.marker())
+		u.unwatch()
+		return fmt.Errorf("update: installing the rollback watchdog: %w", err)
+	}
 	if err := copyFile(path, u.Binary); err != nil {
 		os.Remove(u.marker())
+		u.unwatch()
 		return fmt.Errorf("update: installing the new binary: %w", err)
 	}
 	os.Remove(path)
-	if err := u.spawn(previous); err != nil {
-		// The new binary starts one in Resume.
-		u.log().Error("update: starting the rollback watchdog", "error", err)
-	}
 	u.log().Info("update: installed; restarting", "from", u.Version, "to", version, "rollback_after", probation)
 	return nil
 }
@@ -230,25 +235,17 @@ func (u *Updater) Healthy() {
 		u.healthy = false
 		return
 	}
+	u.unwatch()
 	u.log().Info("update: healthy heartbeat; keeping this version", "version", u.Version, "from", m.From)
 }
 
-func (u *Updater) spawn(previous string) error {
-	if u.Spawn != nil {
-		return u.Spawn(previous)
+func (u *Updater) unwatch() {
+	if u.Unwatch == nil {
+		return
 	}
-	logf, err := os.OpenFile(filepath.Join(u.Dir, "update-watchdog.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
+	if err := u.Unwatch(); err != nil {
+		u.log().Error("update: removing the rollback watchdog", "error", err)
 	}
-	defer logf.Close()
-	cmd := exec.Command(previous, WatchdogCommand)
-	cmd.Stdout, cmd.Stderr = logf, logf
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	return cmd.Process.Release()
 }
 
 // Watchdog waits out the probation in the state directory dir. When the new
@@ -283,20 +280,6 @@ func Watchdog(dir string, restart func() error, logger *slog.Logger) error {
 		}
 		time.Sleep(time.Second)
 	}
-}
-
-// locked reports whether a watchdog holds the lock in dir.
-func locked(dir string) bool {
-	f, err := os.OpenFile(filepath.Join(dir, "update.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return true
-	}
-	syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return false
 }
 
 // ReadMarker reads the marker in the state directory dir.
