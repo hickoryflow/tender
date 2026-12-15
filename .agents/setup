@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb for Tender: installs the Go toolchain and, once the
+# module exists, downloads its dependencies. Safe to rerun on a warm snapshot.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+GO_VERSION=1.27.5
+GO_SHA256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 # linux-amd64
+GO_ROOT=/usr/local/go
+
+step() { printf '==> %s\n' "$*"; }
+
+step "Go ${GO_VERSION}"
+SECONDS=0
+if [[ "$("$GO_ROOT/bin/go" env GOVERSION 2>/dev/null || true)" == "go${GO_VERSION}" ]]; then
+  echo "already installed"
+else
+  if [[ "$(uname -m)" != x86_64 ]]; then
+    echo "setup only pins Go for x86_64, not $(uname -m)" >&2
+    exit 1
+  fi
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL --compressed -o "$tmp/go.tar.gz" "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz"
+  echo "${GO_SHA256}  $tmp/go.tar.gz" | sha256sum -c --quiet
+  sudo rm -rf "$GO_ROOT"
+  sudo tar -C /usr/local -xzf "$tmp/go.tar.gz"
+fi
+echo "took ${SECONDS}s"
+
+# Amp keeps the PATH directories that profile scripts add, so agent shells and
+# services find go and tools installed with `go install`.
+path_line='export PATH="/usr/local/go/bin:$HOME/go/bin:$PATH"'
+grep -Fqx "$path_line" "$HOME/.bash_profile" 2>/dev/null || echo "$path_line" >> "$HOME/.bash_profile"
+export PATH="$GO_ROOT/bin:$HOME/go/bin:$PATH"
+
+if [[ -f go.mod ]]; then
+  step "Go module dependencies"
+  SECONDS=0
+  # Also fetches the toolchain go.mod asks for, if it is newer than GO_VERSION.
+  go mod download
+  echo "took ${SECONDS}s"
+fi
