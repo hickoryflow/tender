@@ -1,0 +1,342 @@
+// Package mockroundhouse is a mock Roundhouse control API for Tender's tests.
+// It issues join tokens, enrolls nodes, verifies control-call signatures,
+// stores heartbeats and events, serves a placement that a test or admin can
+// change, and mints inference JWTs for a node.
+//
+// With a Contract, it checks every request body against api/openapi.yaml and
+// answers 400 on a mismatch, so contract drift fails the caller's test.
+package mockroundhouse
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/hickoryflow/tender/internal/contract"
+	"github.com/hickoryflow/tender/internal/identity"
+)
+
+// MaxTokenTTL is the longest inference-token lifetime the contract allows.
+const MaxTokenTTL = 120 * time.Second
+
+const maxBodyBytes = 1 << 20
+
+// Options configures a Server.
+type Options struct {
+	// Contract, when set, validates request bodies against api/openapi.yaml.
+	Contract *Contract
+	// Now is the clock for signature checks and tokens; defaults to time.Now.
+	Now func() time.Time
+}
+
+// Server is the mock. Its methods are safe for concurrent use.
+type Server struct {
+	contract *Contract
+	now      func() time.Time
+	key      ed25519.PrivateKey
+	mux      *http.ServeMux
+
+	mu     sync.Mutex
+	tokens map[string]bool // unused join tokens
+	nodes  map[string]*node
+	order  []string
+}
+
+type node struct {
+	publicKey     ed25519.PublicKey
+	hostname      string
+	tenderVersion string
+	heartbeats    []contract.Heartbeat
+	events        []contract.Event
+	placement     contract.Placement
+}
+
+// New creates a mock with a fresh Roundhouse signing key.
+func New(opts Options) (*Server, error) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		contract: opts.Contract,
+		now:      opts.Now,
+		key:      key,
+		tokens:   map[string]bool{},
+		nodes:    map[string]*node{},
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	m := http.NewServeMux()
+	m.HandleFunc("POST /api/nodes/enroll", s.enroll)
+	m.HandleFunc("POST /api/nodes/{id}/heartbeat", s.signed(s.heartbeat))
+	m.HandleFunc("GET /api/nodes/{id}/placement", s.signed(s.getPlacement))
+	m.HandleFunc("POST /api/nodes/{id}/events", s.signed(s.postEvents))
+	s.adminRoutes(m)
+	s.mux = m
+	return s, nil
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
+
+// PublicKey is the key that signs inference tokens, as returned at enrollment.
+func (s *Server) PublicKey() ed25519.PublicKey { return s.key.Public().(ed25519.PublicKey) }
+
+// IssueJoinToken returns a new one-time join token.
+func (s *Server) IssueJoinToken() string {
+	t := "join_" + randomHex(16)
+	s.mu.Lock()
+	s.tokens[t] = true
+	s.mu.Unlock()
+	return t
+}
+
+// ErrUnknownNode is returned for a node ID that has not enrolled.
+var ErrUnknownNode = errors.New("unknown node")
+
+// Nodes lists enrolled node IDs in enrollment order.
+func (s *Server) Nodes() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.order...)
+}
+
+// SetPlacement replaces a node's desired models and bumps its placement
+// version, which the next heartbeat reply reports. It returns the new placement.
+func (s *Server) SetPlacement(nodeID string, models []contract.PlacedModel) (contract.Placement, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[nodeID]
+	if !ok {
+		return contract.Placement{}, ErrUnknownNode
+	}
+	if models == nil {
+		models = []contract.PlacedModel{}
+	}
+	n.placement = contract.Placement{Version: n.placement.Version + 1, Models: append([]contract.PlacedModel{}, models...)}
+	return n.placement, nil
+}
+
+// Placement returns a node's current desired placement.
+func (s *Server) Placement(nodeID string) (contract.Placement, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[nodeID]
+	if !ok {
+		return contract.Placement{}, ErrUnknownNode
+	}
+	return n.placement, nil
+}
+
+// Heartbeats returns every heartbeat a node has sent, oldest first.
+func (s *Server) Heartbeats(nodeID string) []contract.Heartbeat {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n, ok := s.nodes[nodeID]; ok {
+		return append([]contract.Heartbeat(nil), n.heartbeats...)
+	}
+	return nil
+}
+
+// Events returns every event a node has reported, oldest first.
+func (s *Server) Events(nodeID string) []contract.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n, ok := s.nodes[nodeID]; ok {
+		return append([]contract.Event(nil), n.events...)
+	}
+	return nil
+}
+
+// MintInferenceToken returns an EdDSA JWT for an inference call to nodeID,
+// with the claims in api/openapi.yaml. ttl must be positive and at most
+// MaxTokenTTL. Tests of the proxy can build bad tokens with SignJWT.
+func (s *Server) MintInferenceToken(nodeID, model string, noStore bool, ttl time.Duration) (string, error) {
+	if ttl <= 0 || ttl > MaxTokenTTL {
+		return "", fmt.Errorf("ttl %v is outside (0, %v]", ttl, MaxTokenTTL)
+	}
+	s.mu.Lock()
+	_, ok := s.nodes[nodeID]
+	s.mu.Unlock()
+	if !ok {
+		return "", ErrUnknownNode
+	}
+	now := s.now()
+	return s.SignJWT(contract.InferenceClaims{
+		Issuer:   "roundhouse",
+		Audience: nodeID,
+		IssuedAt: now.Unix(),
+		Expires:  now.Add(ttl).Unix(),
+		ID:       randomHex(16),
+		Model:    model,
+		NoStore:  noStore,
+	}), nil
+}
+
+// SignJWT signs any claims with the mock's Roundhouse key, without checks.
+func (s *Server) SignJWT(claims contract.InferenceClaims) string {
+	enc := base64.RawURLEncoding
+	header := enc.EncodeToString([]byte(`{"alg":"EdDSA","typ":"JWT"}`))
+	payload, _ := json.Marshal(claims)
+	signingInput := header + "." + enc.EncodeToString(payload)
+	return signingInput + "." + enc.EncodeToString(ed25519.Sign(s.key, []byte(signingInput)))
+}
+
+func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
+	body, ok := s.readBody(w, r, SchemaEnrollRequest)
+	if !ok {
+		return
+	}
+	var req contract.EnrollRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pub, err := base64.StdEncoding.DecodeString(req.PublicKey)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		writeError(w, http.StatusBadRequest, "public_key is not a base64 Ed25519 key")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.tokens[req.Token] {
+		writeError(w, http.StatusUnauthorized, "unknown or used join token")
+		return
+	}
+	for _, n := range s.nodes {
+		if n.publicKey.Equal(ed25519.PublicKey(pub)) {
+			writeError(w, http.StatusConflict, "public key already enrolled")
+			return
+		}
+	}
+	delete(s.tokens, req.Token)
+	id := "node_" + randomHex(8)
+	s.nodes[id] = &node{
+		publicKey:     pub,
+		hostname:      req.Hostname,
+		tenderVersion: req.TenderVersion,
+		placement:     contract.Placement{Models: []contract.PlacedModel{}},
+	}
+	s.order = append(s.order, id)
+	writeJSON(w, http.StatusCreated, contract.EnrollResponse{
+		NodeID:              id,
+		RoundhousePublicKey: base64.StdEncoding.EncodeToString(s.PublicKey()),
+	})
+}
+
+type signedHandler func(w http.ResponseWriter, r *http.Request, nodeID string, body []byte)
+
+// signed checks the node signature before calling h.
+func (s *Server) signed(h signedHandler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+		if err != nil {
+			writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+			return
+		}
+		if r.Header.Get(contract.HeaderNode) != id {
+			writeError(w, http.StatusUnauthorized, contract.HeaderNode+" does not match the path")
+			return
+		}
+		s.mu.Lock()
+		n, ok := s.nodes[id]
+		s.mu.Unlock()
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unknown node")
+			return
+		}
+		if err := identity.Verify(n.publicKey, r, body, s.now()); err != nil {
+			writeError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		h(w, r, id, body)
+	}
+}
+
+func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request, id string, body []byte) {
+	if !s.validate(w, SchemaHeartbeat, body) {
+		return
+	}
+	var hb contract.Heartbeat
+	if err := json.Unmarshal(body, &hb); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mu.Lock()
+	n := s.nodes[id]
+	n.heartbeats = append(n.heartbeats, hb)
+	reply := contract.HeartbeatReply{PlacementVersion: n.placement.Version}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, reply)
+}
+
+func (s *Server) getPlacement(w http.ResponseWriter, r *http.Request, id string, body []byte) {
+	s.mu.Lock()
+	p := s.nodes[id].placement
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) postEvents(w http.ResponseWriter, r *http.Request, id string, body []byte) {
+	if !s.validate(w, SchemaEventBatch, body) {
+		return
+	}
+	var batch contract.EventBatch
+	if err := json.Unmarshal(body, &batch); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mu.Lock()
+	n := s.nodes[id]
+	n.events = append(n.events, batch.Events...)
+	s.mu.Unlock()
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// readBody reads an unsigned request body and validates it.
+func (s *Server) readBody(w http.ResponseWriter, r *http.Request, schema string) ([]byte, bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+		return nil, false
+	}
+	return body, s.validate(w, schema, body)
+}
+
+func (s *Server) validate(w http.ResponseWriter, schema string, body []byte) bool {
+	if s.contract == nil {
+		return true
+	}
+	if err := s.contract.Validate(schema, body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
