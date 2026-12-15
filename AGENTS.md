@@ -22,6 +22,7 @@ Tender is the Go node client for Roundhouse. Read `docs/` for the plan; `docs/bu
 
 ## Rules
 
+- `api/openapi.yaml` is the source of truth for the Roundhouse contract, and Roundhouse keeps a copy. Don't change it without agreement from the Tender coordinator, who takes it to the cross-project Space first.
 - Standard library first. Add a dependency only when it removes real work, such as YAML parsing or OpenAPI validation.
 - Never log prompt or response content. Log lifecycle events only.
 - Runtimes listen on 127.0.0.1 only; the proxy is the one network port.
