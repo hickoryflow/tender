@@ -1,0 +1,270 @@
+// Package vllm drives vLLM's OpenAI server: one supervised `vllm serve`
+// process per placed model, each on its own 127.0.0.1 port, installed with a
+// pinned uv into its own directory. docs/architecture/spikes/vllm.md has the
+// findings behind the flags used here.
+package vllm
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+
+	"github.com/hickoryflow/tender/internal/contract"
+	rt "github.com/hickoryflow/tender/internal/runtime"
+	"github.com/hickoryflow/tender/internal/runtime/pyrt"
+	"github.com/hickoryflow/tender/internal/runtime/supervise"
+)
+
+// PinnedVersion is the vLLM release this Tender release installs.
+const PinnedVersion = "0.35.0"
+
+// Config says where the adapter keeps its files.
+type Config struct {
+	RuntimeDir string // installs go in RuntimeDir/vllm/<version>
+	ModelDir   string // model directories, one per model
+	StateDir   string // pid and log files of the server processes
+	HTTPClient *http.Client
+	// Accelerator forces "cuda" or "cpu"; empty picks CUDA. The CPU build is
+	// for tests and machines without a GPU.
+	Accelerator string
+	// CPUKVCacheGB is the KV cache size of the CPU build [1].
+	CPUKVCacheGB int
+	// Supervise tunes restarts. OnEvent there is replaced by the one below.
+	Supervise supervise.Options
+	// OnEvent, when set, receives each server process's lifecycle events.
+	OnEvent func(model string, e supervise.Event)
+}
+
+// Adapter implements runtime.Adapter for vLLM.
+type Adapter struct {
+	cfg     Config
+	models  pyrt.Models
+	servers *pyrt.Servers
+}
+
+var _ rt.Adapter = (*Adapter)(nil)
+
+func New(cfg Config) *Adapter {
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = http.DefaultClient
+	}
+	if cfg.CPUKVCacheGB <= 0 {
+		cfg.CPUKVCacheGB = 1
+	}
+	return &Adapter{
+		cfg:    cfg,
+		models: pyrt.Models{Dir: cfg.ModelDir, Client: cfg.HTTPClient},
+		servers: &pyrt.Servers{
+			Runtime: "vllm", StateDir: filepath.Join(cfg.StateDir, "vllm"),
+			Supervise: cfg.Supervise, OnEvent: cfg.OnEvent,
+		},
+	}
+}
+
+func (a *Adapter) Name() contract.RuntimeName { return contract.VLLM }
+
+func (a *Adapter) installRoot() string { return filepath.Join(a.cfg.RuntimeDir, "vllm") }
+
+func (a *Adapter) accelerator() string {
+	if a.cfg.Accelerator != "" {
+		return a.cfg.Accelerator
+	}
+	return "cuda"
+}
+
+// gpuMemoryMB checks the NVIDIA driver and returns the first GPU's total
+// memory. vLLM ships its own CUDA runtime; only the driver is the owner's.
+func gpuMemoryMB(ctx context.Context) (int64, error) {
+	path, err := exec.LookPath("nvidia-smi")
+	if err != nil {
+		return 0, fmt.Errorf("vllm: no NVIDIA driver found (nvidia-smi is missing); install the NVIDIA driver first")
+	}
+	out, err := exec.CommandContext(ctx, path, "--query-gpu=memory.total", "--format=csv,noheader,nounits").CombinedOutput()
+	if err != nil {
+		return 0, fmt.Errorf("vllm: nvidia-smi cannot talk to the NVIDIA driver; check the driver install: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	mb, err := strconv.ParseInt(strings.TrimSpace(first), 10, 64)
+	if err != nil || mb <= 0 {
+		return 0, fmt.Errorf("vllm: nvidia-smi reported no GPU memory: %q", out)
+	}
+	return mb, nil
+}
+
+// Install installs vLLM into RuntimeDir/vllm/<version>. The CUDA build needs
+// the NVIDIA driver, which Install checks before downloading anything. source
+// is not supported yet: vLLM is a set of Python wheels, not one package.
+func (a *Adapter) Install(ctx context.Context, version, source string) error {
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("vllm: needs Linux or WSL, not %s", runtime.GOOS)
+	}
+	if version != PinnedVersion {
+		return fmt.Errorf("vllm: no pinned build of %q (this Tender pins %s)", version, PinnedVersion)
+	}
+	if source != "" {
+		return fmt.Errorf("vllm: installing from runtime_source is not supported; vLLM installs from PyPI")
+	}
+	accel := a.accelerator()
+	dir := filepath.Join(a.installRoot(), version)
+	if m, err := pyrt.ReadMarker(dir); err == nil && m.Accelerator == accel {
+		return nil
+	}
+	var pip []string
+	switch accel {
+	case "cuda":
+		if _, err := gpuMemoryMB(ctx); err != nil {
+			return err
+		}
+		pip = []string{"vllm==" + version, "--torch-backend", "auto"}
+	case "cpu":
+		arch := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
+		pip = []string{
+			"https://github.com/vllm-project/vllm/releases/download/v" + version + "/vllm-" + version + "+cpu-cp38-abi3-manylinux_2_39_" + arch + ".whl",
+			"--extra-index-url", "https://download.pytorch.org/whl/cpu", "--index-strategy", "unsafe-best-match",
+		}
+	default:
+		return fmt.Errorf("vllm: unknown accelerator %q", accel)
+	}
+	if err := pyrt.InstallVenv(ctx, a.cfg.HTTPClient, dir, pip...); err != nil {
+		return fmt.Errorf("vllm install: %w", err)
+	}
+	pkgs, err := pyrt.Python(ctx, dir, `import importlib.metadata as m; print("vllm", m.version("vllm"), "torch", m.version("torch"))`)
+	if err != nil {
+		return fmt.Errorf("vllm install: %w", err)
+	}
+	if accel == "cuda" {
+		// The driver can be too old for the CUDA build in the wheel.
+		ok, err := pyrt.Python(ctx, dir, "import torch; print(torch.cuda.is_available())")
+		if err != nil || ok != "True" {
+			return fmt.Errorf("vllm install: the CUDA build of torch finds no usable GPU; update the NVIDIA driver to one that supports %s (%v)", pkgs, err)
+		}
+	}
+	return pyrt.WriteMarker(dir, pyrt.Marker{Version: version, Accelerator: accel, Packages: pkgs})
+}
+
+func (a *Adapter) Detect(ctx context.Context) (rt.Install, bool, error) {
+	return pyrt.Detect(a.installRoot())
+}
+
+func (a *Adapter) ListModels(ctx context.Context) ([]rt.ModelFile, error) {
+	return a.models.List()
+}
+
+func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress rt.Progress) error {
+	return a.models.Download(ctx, m, progress)
+}
+
+// serverArgs is the `vllm serve` command line. It keeps prompts out of logs
+// and off disk: --disable-log-requests and --disable-uvicorn-access-log turn
+// request logging off, and --enable-log-outputs, --kv-offloading-size and
+// --kv-transfer-config, which log outputs or move KV data out of memory, are
+// never passed.
+func serverArgs(modelDir, model string, port, ctxSize int, gpuUtil string) []string {
+	args := []string{
+		"serve", modelDir,
+		"--served-model-name", model,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--disable-log-requests",
+		"--disable-uvicorn-access-log",
+	}
+	if ctxSize > 0 {
+		args = append(args, "--max-model-len", strconv.Itoa(ctxSize))
+	}
+	if gpuUtil != "" {
+		args = append(args, "--gpu-memory-utilization", gpuUtil)
+	}
+	return args
+}
+
+// Load starts `vllm serve` for m and returns once it listens, which vLLM
+// does only after the weights are loaded and warmed up.
+func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
+	modelDir, err := a.models.Ready(m.Model)
+	if err != nil {
+		return fmt.Errorf("vllm: %w", err)
+	}
+	dir, marker, err := pyrt.InstallDir(a.installRoot(), m.RuntimeVersion)
+	if err != nil {
+		return fmt.Errorf("vllm: %w", err)
+	}
+	// The GPU share is the placement's memory over the GPU's total.
+	gpuUtil := ""
+	if marker.Accelerator == "cuda" {
+		total, err := gpuMemoryMB(ctx)
+		if err != nil {
+			return err
+		}
+		if m.MemoryMB <= 0 || m.MemoryMB > total {
+			return fmt.Errorf("vllm: %s asks for %d MB of a %d MB GPU", m.Model, m.MemoryMB, total)
+		}
+		gpuUtil = strconv.FormatFloat(float64(m.MemoryMB)/float64(total), 'f', 3, 64)
+	}
+	tmp, err := a.tmpDir(m.Model)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		return err
+	}
+	env := pyrt.Env(
+		"HF_HUB_OFFLINE=1",
+		"HF_HOME="+filepath.Join(dir, "hf-empty"),
+		"VLLM_CACHE_ROOT="+filepath.Join(dir, "cache"),
+		"TMPDIR="+tmp,
+		"VLLM_NO_USAGE_STATS=1",
+		"DO_NOT_TRACK=1",
+	)
+	if marker.Accelerator == "cpu" {
+		env = append(env, "VLLM_CPU_KVCACHE_SPACE="+strconv.Itoa(a.cfg.CPUKVCacheGB))
+	}
+	return a.servers.Load(ctx, m.Model, func(port int) (supervise.Spec, error) {
+		return supervise.Spec{
+			Path: filepath.Join(dir, "venv", "bin", "vllm"),
+			Args: serverArgs(modelDir, m.Model, port, m.Context, gpuUtil),
+			Env:  env,
+			Dir:  tmp,
+		}, nil
+	})
+}
+
+// tmpDir is the model's TMPDIR, where each vLLM launch leaves a small
+// rendezvous file that Unload deletes.
+func (a *Adapter) tmpDir(model string) (string, error) {
+	base, err := a.servers.Files(model)
+	if err != nil {
+		return "", err
+	}
+	return base + ".tmp", nil
+}
+
+// Unload stops the model's server with its engine core and workers.
+func (a *Adapter) Unload(ctx context.Context, model string) error {
+	if err := a.servers.Unload(ctx, model); err != nil {
+		return err
+	}
+	if tmp, err := a.tmpDir(model); err == nil {
+		os.RemoveAll(tmp)
+	}
+	return nil
+}
+
+// Detach stops supervising every server and leaves them running, for the
+// next Tender to adopt.
+func (a *Adapter) Detach() { a.servers.Detach() }
+
+// Health returns nil when GET /health answers 200; it answers 503 once the
+// engine has died.
+func (a *Adapter) Health(ctx context.Context, model string) error {
+	return a.servers.Health(ctx, model)
+}
+
+// Endpoint returns the server's base URL. Requests must name the model as
+// placed, which is the server's --served-model-name.
+func (a *Adapter) Endpoint(model string) (string, bool) { return a.servers.Endpoint(model) }

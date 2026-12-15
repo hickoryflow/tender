@@ -80,6 +80,10 @@ type Config struct {
 	Transport http.RoundTripper
 	// Now is the clock for token expiry. Default time.Now.
 	Now func() time.Time
+	// Rewrite, when set, may change the JSON body of a request for model
+	// before it is forwarded, such as mlx.Adapter.RewriteRequest, which
+	// removes fields that make mlx_lm load other files.
+	Rewrite func(model string, body map[string]json.RawMessage)
 }
 
 // Proxy is an http.Handler for the inference endpoints.
@@ -308,8 +312,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(sw, http.StatusServiceUnavailable, "runtime unavailable")
 		return
 	}
-	if claims.NoStore {
-		if body, err = withCachePromptOff(body); err != nil {
+	if claims.NoStore || p.cfg.Rewrite != nil {
+		if body, err = p.rewrite(claims, body); err != nil {
 			writeError(sw, http.StatusBadRequest, "body must be a JSON object with a model")
 			return
 		}
@@ -329,13 +333,19 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.rp.ServeHTTP(sw, r)
 }
 
-// withCachePromptOff sets "cache_prompt": false on a JSON object.
-func withCachePromptOff(body []byte) ([]byte, error) {
+// rewrite applies Config.Rewrite to a JSON object and, for a no_store
+// request, sets "cache_prompt": false.
+func (p *Proxy) rewrite(claims contract.InferenceClaims, body []byte) ([]byte, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return nil, err
 	}
-	obj["cache_prompt"] = json.RawMessage("false")
+	if p.cfg.Rewrite != nil {
+		p.cfg.Rewrite(claims.Model, obj)
+	}
+	if claims.NoStore {
+		obj["cache_prompt"] = json.RawMessage("false")
+	}
 	return json.Marshal(obj)
 }
 

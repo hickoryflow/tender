@@ -3,6 +3,8 @@ package supervise
 import (
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -136,6 +138,43 @@ func TestStopKillsProcessThatIgnoresTerm(t *testing.T) {
 	p.Stop()
 	if alive(pid) || time.Since(began) < 300*time.Millisecond {
 		t.Fatalf("alive %v after %v; want killed after the 300ms stop timeout", alive(pid), time.Since(began))
+	}
+}
+
+// vLLM forks an engine core that outlives a crashed API server and keeps
+// gigabytes of memory, so a crash or a stop must end the whole process group.
+func TestCrashAndStopEndTheWholeProcessGroup(t *testing.T) {
+	dir := t.TempDir()
+	childFile := filepath.Join(dir, "child")
+	// The child ignores SIGTERM, so only the group SIGKILL ends it.
+	script := "(trap '' TERM; exec sleep 60) & echo $! > " + childFile + ".tmp; mv " + childFile + ".tmp " + childFile + "; wait"
+	p, err := Start(spec(t, dir, script), Options{BaseBackoff: 50 * time.Millisecond, StopTimeout: 300 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := func() int {
+		var pid int
+		waitFor(t, "the child to start", func() bool {
+			b, err := os.ReadFile(childFile)
+			if err != nil {
+				return false
+			}
+			pid, err = strconv.Atoi(strings.TrimSpace(string(b)))
+			return err == nil && alive(pid)
+		})
+		os.Remove(childFile)
+		return pid
+	}
+
+	first, leader := child(), p.PID()
+	syscall.Kill(leader, syscall.SIGKILL)
+	waitFor(t, "the orphaned child to be killed", func() bool { return !alive(first) })
+	waitFor(t, "a restart", func() bool { return p.State() == Running && p.PID() != leader })
+
+	second := child()
+	p.Stop()
+	if alive(second) {
+		t.Fatalf("child %d of a stopped process still running", second)
 	}
 }
 

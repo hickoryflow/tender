@@ -53,6 +53,16 @@ The interface has eight operations:
 
 All three runtimes share one supervision design. Ollama is not supported because its main job, installing and managing models, is what Tender does itself.
 
+Each server process leads its own process group. On unload, and after a crash before a restart, Tender kills the whole group, because vLLM's engine core outlives a crashed API server and keeps its memory.
+
+### vLLM and MLX
+
+- **Install.** A pinned uv puts a managed Python 3.12 and a venv in `<runtimes>/<runtime>/<version>`, then installs `vllm==0.35.0` (CUDA build, CPU build for tests) or `mlx-lm==0.32.2`. vLLM first checks `nvidia-smi` and stops with "no NVIDIA driver found" without it, then checks that torch sees the GPU. MLX needs native arm64 macOS 14 or later and checks that Metal is available.
+- **Models.** Roundhouse's cache serves a model directory (`config.json`, `*.safetensors`, tokenizer files) as one tar archive, since a placement has one link and one checksum. Tender verifies it, unpacks it and loads the directory offline (`HF_HUB_OFFLINE=1`).
+- **vLLM** runs `vllm serve <dir> --served-model-name <model>` with `--disable-log-requests --disable-uvicorn-access-log`, and `--gpu-memory-utilization` set to the placement's memory over the GPU's total. It listens only once the model is warmed up.
+- **MLX** runs `mlx_lm server --model <model> --log-level CRITICAL` from a working directory where the placed model's name is a symlink to its files. mlx_lm loads whatever a request's `model` names, but the proxy only forwards a request to the server of the model the body names, so that name is always the server's own model. The proxy's optional `Rewrite` hook removes `adapters` and `draft_model`, which would also load other files.
+- **Still open:** the CUDA install, GPU memory sharing, load times and the GPU orphan test need an NVIDIA machine and a DGX Spark. See "Needs an NVIDIA machine" in [spikes/vllm.md](spikes/vllm.md).
+
 ### Runtime installation
 
 - Tender installs each runtime itself, at a version pinned by the Tender release.

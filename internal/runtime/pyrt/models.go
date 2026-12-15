@@ -1,0 +1,141 @@
+package pyrt
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/hickoryflow/tender/internal/contract"
+	"github.com/hickoryflow/tender/internal/download"
+	rt "github.com/hickoryflow/tender/internal/runtime"
+)
+
+// Models keeps Hugging Face style model directories in Dir, one per model:
+// config.json, the *.safetensors weights and the tokenizer files. A placement
+// gives one link and one SHA-256, so Roundhouse's cache serves each model
+// directory as one tar (or tar.gz) archive. Download verifies the archive,
+// unpacks it, and records its checksum in Dir/<name>.sha256, which also marks
+// the directory complete.
+type Models struct {
+	Dir    string
+	Client *http.Client
+}
+
+// Path maps a model name, which may contain slashes, to its directory.
+func (s Models) Path(model string) (string, error) {
+	name := strings.ReplaceAll(model, "/", "--")
+	for _, seg := range strings.Split(model, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.ContainsAny(seg, `\`) {
+			return "", fmt.Errorf("bad model name %q", model)
+		}
+	}
+	return filepath.Join(s.Dir, name), nil
+}
+
+// Ready returns the model's directory once it is downloaded and complete.
+func (s Models) Ready(model string) (string, error) {
+	dir, err := s.Path(model)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(dir + ".sha256"); err != nil {
+		return "", fmt.Errorf("model %s is not downloaded", model)
+	}
+	return dir, checkModelDir(dir)
+}
+
+// checkModelDir checks for the files every runtime needs to load a model.
+func checkModelDir(dir string) error {
+	for _, f := range []string{"config.json", "tokenizer_config.json"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			return fmt.Errorf("model directory %s has no %s", filepath.Base(dir), f)
+		}
+	}
+	if w, _ := filepath.Glob(filepath.Join(dir, "*.safetensors")); len(w) == 0 {
+		return fmt.Errorf("model directory %s has no *.safetensors weights", filepath.Base(dir))
+	}
+	return nil
+}
+
+// Download fetches and unpacks m.Source. The archive is resumed and checked
+// by internal/download and deleted once unpacked.
+func (s Models) Download(ctx context.Context, m contract.PlacedModel, progress rt.Progress) error {
+	dir, err := s.Path(m.Model)
+	if err != nil {
+		return err
+	}
+	sum := strings.ToLower(m.SHA256)
+	if b, err := os.ReadFile(dir + ".sha256"); err == nil && strings.TrimSpace(string(b)) == sum {
+		return nil
+	}
+	name := filepath.Base(dir)
+	archive := filepath.Join(s.Dir, ".downloads", name+".tar")
+	if err := download.Fetch(ctx, s.Client, m.Source, archive, m.SHA256, progress); err != nil {
+		return err
+	}
+	tmp := filepath.Join(s.Dir, ".tmp-"+name)
+	if err := os.RemoveAll(tmp); err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	if err := extractArchive(archive, tmp, false); err != nil {
+		return fmt.Errorf("unpack %s: %w", m.Model, err)
+	}
+	// Accept an archive that wraps the files in one top directory.
+	root := tmp
+	if entries, _ := os.ReadDir(tmp); len(entries) == 1 && entries[0].IsDir() {
+		root = filepath.Join(tmp, entries[0].Name())
+	}
+	if err := checkModelDir(root); err != nil {
+		return fmt.Errorf("archive for %s: %w", m.Model, err)
+	}
+	os.Remove(dir + ".sha256")
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := os.Rename(root, dir); err != nil {
+		return err
+	}
+	if err := os.WriteFile(dir+".sha256", []byte(sum+"\n"), 0o644); err != nil {
+		return err
+	}
+	os.Remove(archive)
+	return nil
+}
+
+// List lists the complete model directories, with the archive checksum and
+// the total size of their files.
+func (s Models) List() ([]rt.ModelFile, error) {
+	sums, err := filepath.Glob(filepath.Join(s.Dir, "*.sha256"))
+	if err != nil {
+		return nil, err
+	}
+	var out []rt.ModelFile
+	for _, p := range sums {
+		dir := strings.TrimSuffix(p, ".sha256")
+		if checkModelDir(dir) != nil {
+			continue
+		}
+		sum, _ := os.ReadFile(p)
+		var size int64
+		filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type().IsRegular() {
+				if fi, err := d.Info(); err == nil {
+					size += fi.Size()
+				}
+			}
+			return nil
+		})
+		out = append(out, rt.ModelFile{
+			Model:  strings.ReplaceAll(filepath.Base(dir), "--", "/"),
+			Path:   dir,
+			SHA256: strings.TrimSpace(string(sum)),
+			Bytes:  size,
+		})
+	}
+	return out, nil
+}
