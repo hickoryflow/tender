@@ -20,6 +20,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -313,6 +314,7 @@ func (s *Server) signed(h signedHandler) http.HandlerFunc {
 func (s *Server) deregister(w http.ResponseWriter, r *http.Request, id string, body []byte) {
 	s.mu.Lock()
 	delete(s.nodes, id)
+	s.order = slices.DeleteFunc(s.order, func(n string) bool { return n == id })
 	s.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
