@@ -76,6 +76,15 @@ Tender compares what Roundhouse wants with what the node has, and closes the gap
 5. It installs the runtime if the node lacks it, downloads any missing model and reports progress.
 6. It loads each new model, waits for a health check, runs one test prompt and measures tokens per second.
 7. It reports the model ready, and Roundhouse starts routing requests to it.
+8. It saves the applied placement and the model inventory to the state file.
+
+Details:
+
+- **Fit check.** The memory the additions need (`memory_mb`) must fit in free system memory plus what the removed models hold. Downloads (`size_mb`, for files not already on disk) must fit in free disk and under `disk_limit_gb`. A runtime the node has no adapter for is also a rejection. GPU memory is not checked yet.
+- **What counts as a change.** A model is reloaded when its runtime, runtime version, checksum or context changes. The `source` link is ignored, since it changes on every fetch.
+- **Time limits.** Draining waits up to 2 minutes, then unloads anyway. A loaded model has 10 minutes to pass its health check.
+- **A model that fails to come up** is reported `failed` and the rest of the placement still applies. The next placement version retries it.
+- **Events** wait in a queue while Roundhouse is unreachable and are sent once it answers again.
 
 ### Failure handling
 

@@ -2,19 +2,51 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	goruntime "runtime"
+	"syscall"
+	"time"
+
+	"github.com/hickoryflow/tender/internal/config"
+	"github.com/hickoryflow/tender/internal/contract"
+	"github.com/hickoryflow/tender/internal/control"
+	"github.com/hickoryflow/tender/internal/identity"
+	"github.com/hickoryflow/tender/internal/node"
+	"github.com/hickoryflow/tender/internal/runtime"
+	"github.com/hickoryflow/tender/internal/runtime/llamacpp"
+	"github.com/hickoryflow/tender/internal/runtime/supervise"
+	"github.com/hickoryflow/tender/internal/service"
+	"github.com/hickoryflow/tender/internal/state"
 )
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
 
 const usage = `usage: tender <command>
 
 commands:
-  join <roundhouse-url> <token>  enroll this node and start the service
-  status                         show connection, placement and models
-  logs                           follow the service log
-  drain                          stop taking new requests
-  leave                          unload models and deregister this node
-  run                            run the service in the foreground (used by systemd and launchd)
+  join [--proxy-url URL] <roundhouse-url> <token>
+                 enroll this node and start the service
+  status         show connection, placement and models
+  logs           follow the service log
+  drain          stop taking new requests
+  undrain        take new requests again
+  leave          unload models and remove this node
+  run            run the service in the foreground (used by systemd and launchd)
 `
 
 func main() {
@@ -22,6 +54,374 @@ func main() {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	fmt.Fprintf(os.Stderr, "tender: %s is not implemented yet\n", os.Args[1])
-	os.Exit(1)
+	cmds := map[string]func([]string) error{
+		"join": join, "status": status, "logs": logs, "drain": drain,
+		"undrain": undrain, "leave": leave, "run": run,
+	}
+	cmd, ok := cmds[os.Args[1]]
+	if !ok {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	if err := cmd(os.Args[2:]); err != nil {
+		fmt.Fprintf(os.Stderr, "tender %s: %v\n", os.Args[1], err)
+		os.Exit(1)
+	}
+}
+
+// socketDir holds the status and control sockets of the running service.
+func socketDir() string {
+	if goruntime.GOOS == "darwin" {
+		return "/var/run/tender"
+	}
+	return "/run/tender"
+}
+
+func statusSocket() string  { return filepath.Join(socketDir(), "status.sock") }
+func controlSocket() string { return filepath.Join(socketDir(), "control.sock") }
+
+func loadAll() (config.Config, *state.State, error) {
+	cfg, err := config.Load(config.DefaultPath())
+	if err != nil {
+		return cfg, nil, err
+	}
+	st, err := state.Load(cfg.StateFile)
+	return cfg, st, err
+}
+
+func newAdapter(cfg config.Config, onEvent func(string, supervise.Event)) *llamacpp.Adapter {
+	return llamacpp.New(llamacpp.Config{
+		RuntimeDir: cfg.RuntimesDir,
+		ModelDir:   cfg.ModelDir,
+		StateDir:   filepath.Dir(cfg.StateFile),
+		OnEvent:    onEvent,
+	})
+}
+
+func join(args []string) error {
+	fs := flag.NewFlagSet("join", flag.ContinueOnError)
+	proxyURL := fs.String("proxy-url", "", "address Roundhouse uses to reach this node's proxy, such as http://node.tailnet:8740")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		return errors.New("usage: tender join [--proxy-url URL] <roundhouse-url> <token>")
+	}
+	rhURL, token := fs.Arg(0), fs.Arg(1)
+
+	// Check everything that can fail before spending the one-time token.
+	mgr, err := service.New()
+	if err != nil {
+		return err
+	}
+	if os.Geteuid() != 0 {
+		return service.ErrNotRoot
+	}
+	cfgPath := config.DefaultPath()
+	cfg, st, err := loadAll()
+	if err != nil {
+		return err
+	}
+	if st.NodeID != "" {
+		return fmt.Errorf("this node already joined as %s; run tender leave first", st.NodeID)
+	}
+	cfg.RoundhouseURL = rhURL
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if *proxyURL == "" {
+		if *proxyURL, err = deriveProxyURL(cfg.Listen, rhURL); err != nil {
+			return err
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return err
+	}
+
+	id, err := identity.Generate()
+	if err != nil {
+		return err
+	}
+	host, _ := os.Hostname()
+	client := control.New(rhURL, id, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	resp, err := client.Enroll(ctx, token, host, version, *proxyURL)
+	if err != nil {
+		return err
+	}
+	if err := id.Save(cfg.KeyFile()); err != nil {
+		return err
+	}
+	st.NodeID, st.RoundhousePublicKey = resp.NodeID, resp.RoundhousePublicKey
+	if err := state.Save(cfg.StateFile, st); err != nil {
+		return err
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Joined as %s. Roundhouse reaches this node at %s.\n", resp.NodeID, *proxyURL)
+
+	spec := service.Spec{Name: service.DefaultName, Program: exe, Args: []string{"run"}, Env: map[string]string{config.EnvPath: cfgPath}}
+	if err := mgr.Install(spec); err != nil {
+		return fmt.Errorf("installing the service: %w", err)
+	}
+	if err := mgr.Start(service.DefaultName); err != nil {
+		return fmt.Errorf("starting the service: %w", err)
+	}
+	fmt.Println("The tender service is running.")
+	return nil
+}
+
+// deriveProxyURL builds the proxy URL from the listen address. When it listens
+// on every interface, it uses the address this machine reaches Roundhouse
+// from, which Roundhouse can most likely reach back.
+func deriveProxyURL(listen, rhURL string) (string, error) {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", err
+	}
+	if ip := net.ParseIP(host); host == "" || ip.IsUnspecified() {
+		u, err := url.Parse(rhURL)
+		if err != nil {
+			return "", err
+		}
+		rport := u.Port()
+		if rport == "" {
+			rport = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+		}
+		c, err := net.Dial("udp", net.JoinHostPort(u.Hostname(), rport))
+		if err != nil {
+			return "", fmt.Errorf("finding this node's address (set --proxy-url): %w", err)
+		}
+		host = c.LocalAddr().(*net.UDPAddr).IP.String()
+		c.Close()
+	}
+	return "http://" + net.JoinHostPort(host, port), nil
+}
+
+// socketClient talks HTTP to the running service over a Unix socket.
+func socketClient(path string, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", path)
+		}},
+	}
+}
+
+func controlCall(path string, timeout time.Duration) error {
+	resp, err := socketClient(controlSocket(), timeout).Post("http://tender"+path, "", nil)
+	if err != nil {
+		if os.Geteuid() != 0 {
+			return service.ErrNotRoot
+		}
+		return fmt.Errorf("the tender service is not reachable: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("%s: %s", resp.Status, bytes.TrimSpace(msg))
+	}
+	return nil
+}
+
+func status(args []string) error {
+	resp, err := socketClient(statusSocket(), 5*time.Second).Get("http://tender/status")
+	if err != nil {
+		fmt.Println("Service:    not running")
+		if cfg, st, err := loadAll(); err == nil {
+			if st.NodeID == "" {
+				fmt.Println("Node:       not joined")
+				return nil
+			}
+			fmt.Printf("Node:       %s\nRoundhouse: %s\n", st.NodeID, cfg.RoundhouseURL)
+			if st.Placement != nil {
+				fmt.Printf("Placement:  version %d, %d models\n", st.Placement.Version, len(st.Placement.Models))
+			}
+		}
+		return nil
+	}
+	defer resp.Body.Close()
+	var s node.Status
+	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
+		return err
+	}
+	fmt.Println("Service:    running")
+	fmt.Printf("Node:       %s\n", s.NodeID)
+	switch {
+	case s.Connected:
+		fmt.Printf("Roundhouse: connected (last heartbeat %s ago)\n", time.Since(s.LastHeartbeat).Round(time.Second))
+	case s.LastHeartbeat.IsZero():
+		fmt.Printf("Roundhouse: not reached yet: %s\n", s.LastError)
+	default:
+		fmt.Printf("Roundhouse: unreachable since %s: %s\n", s.LastHeartbeat.Format(time.RFC3339), s.LastError)
+	}
+	fmt.Printf("Placement:  version %d\n", s.PlacementVersion)
+	fmt.Printf("Queue:      %d requests\n", s.QueueDepth)
+	if s.Draining {
+		fmt.Println("Draining:   yes, taking no new requests (tender undrain to resume)")
+	}
+	if len(s.Models) == 0 {
+		fmt.Println("Models:     none")
+	}
+	for _, m := range s.Models {
+		fmt.Printf("Model:      %s (%s, %s, %.1f tokens/s)\n", m.Model, m.Runtime, m.State, m.TokensPerSecond)
+	}
+	return nil
+}
+
+func logs(args []string) error {
+	var cmd *exec.Cmd
+	if goruntime.GOOS == "darwin" {
+		cmd = exec.Command("tail", "-n", "100", "-F", service.LogPath(service.DefaultName))
+	} else {
+		cmd = exec.Command("journalctl", "-u", service.DefaultName+".service", "-n", "100", "-f")
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
+func drain(args []string) error {
+	if err := controlCall("/drain", 10*time.Second); err != nil {
+		return err
+	}
+	fmt.Println("Draining: running requests finish and no new ones start. Run tender undrain to take work again.")
+	return nil
+}
+
+func undrain(args []string) error {
+	if err := controlCall("/undrain", 10*time.Second); err != nil {
+		return err
+	}
+	fmt.Println("Taking requests again.")
+	return nil
+}
+
+// leave unloads every model before it removes the service, since stopping the
+// service leaves runtime processes running. The contract has no deregister
+// call, so the node stays listed in Roundhouse until an admin removes it.
+func leave(args []string) error {
+	mgr, err := service.New()
+	if err != nil {
+		return err
+	}
+	if os.Geteuid() != 0 {
+		return service.ErrNotRoot
+	}
+	cfgPath := config.DefaultPath()
+	cfg, st, err := loadAll()
+	if err != nil {
+		return err
+	}
+	if st.NodeID == "" {
+		return errors.New("this node has not joined")
+	}
+
+	// The running service drains each model before unloading it.
+	fmt.Println("Unloading models...")
+	if err := controlCall("/unload", 10*time.Minute); err != nil {
+		fmt.Printf("The service could not unload them (%v); stopping it and unloading directly.\n", err)
+	}
+	if err := mgr.Stop(service.DefaultName); err != nil {
+		if s, serr := mgr.Status(service.DefaultName); serr != nil || s.Running {
+			return fmt.Errorf("stopping the service: %w", err)
+		}
+	}
+	// Catch anything still running, such as when the service was down.
+	ad := newAdapter(cfg, nil)
+	ctx := context.Background()
+	names := map[string]bool{}
+	if st.Placement != nil {
+		for _, m := range st.Placement.Models {
+			names[m.Model] = true
+		}
+	}
+	if files, err := ad.ListModels(ctx); err == nil {
+		for _, f := range files {
+			names[f.Model] = true
+		}
+	}
+	for name := range names {
+		if err := ad.Unload(ctx, name); err != nil {
+			return fmt.Errorf("unloading %s: %w", name, err)
+		}
+	}
+
+	if err := mgr.Uninstall(service.DefaultName); err != nil {
+		return err
+	}
+	for _, f := range []string{cfg.KeyFile(), cfg.StateFile} {
+		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	cfg.RoundhouseURL = ""
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("Left. Node %s still appears in Roundhouse until an admin removes it there.\n", st.NodeID)
+	fmt.Printf("Downloaded models stay in %s; delete them to free the space.\n", cfg.ModelDir)
+	return nil
+}
+
+func run(args []string) error {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	slog.SetDefault(logger)
+	cfg, st, err := loadAll()
+	if err != nil {
+		return err
+	}
+	if st.NodeID == "" || cfg.RoundhouseURL == "" {
+		return errors.New("this node has not joined; run tender join first")
+	}
+	key, err := st.RoundhouseKey()
+	if err != nil {
+		return err
+	}
+	id, err := identity.Load(cfg.KeyFile())
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(cfg.ModelDir, 0o755); err != nil {
+		return err
+	}
+
+	var n *node.Node
+	ad := newAdapter(cfg, func(model string, e supervise.Event) {
+		switch e.Kind {
+		case supervise.EventCrashed:
+			logger.Warn("runtime crashed; restarting", "model", model, "crashes", e.Crashes, "error", e.Err)
+		case supervise.EventFailed:
+			n.ModelFailed(model, fmt.Sprintf("runtime crashed %d times: %v", e.Crashes, e.Err))
+		}
+	})
+	defer ad.Detach() // runtimes keep serving; the next Tender adopts them
+
+	ncfg := node.Config{
+		Client:        control.New(cfg.RoundhouseURL, id, st.NodeID),
+		RoundhouseKey: key,
+		Adapters:      []runtime.Adapter{ad},
+		State:         st,
+		StateFile:     cfg.StateFile,
+		TenderVersion: version,
+		Listen:        cfg.Listen,
+		Hardware:      func() contract.Hardware { return node.ReadHardware(cfg.ModelDir) },
+		DiskLimitMB:   cfg.DiskLimitGB * 1024,
+		Logger:        logger,
+	}
+	if err := os.MkdirAll(socketDir(), 0o755); err == nil {
+		ncfg.StatusSocket, ncfg.ControlSocket = statusSocket(), controlSocket()
+	} else {
+		logger.Warn("no status or control socket; tender status, drain and leave cannot reach this process", "error", err)
+	}
+	n = node.New(ncfg)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	return n.Run(ctx)
 }
