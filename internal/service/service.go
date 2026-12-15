@@ -1,7 +1,7 @@
 // Package service installs Tender as a system service: a systemd unit on Linux
 // and WSL, a launchd daemon on macOS. Either way Tender starts at boot and is
 // restarted when it fails, and stopping or restarting Tender leaves its model
-// runtime processes running so a new Tender can adopt them (docs/operations.md).
+// runtime processes running so a new Tender can adopt them (docs/architecture/overview.md, Updates).
 package service
 
 import (

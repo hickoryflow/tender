@@ -1,0 +1,18 @@
+# Everyday use
+
+Most of the time you can forget Tender is there. These are the few things you might want to do. Type each one in a terminal.
+
+| To do this | Type |
+| --- | --- |
+| See if the computer is connected and which models it is running | `tender status` |
+| Free up the computer for something else, such as gaming or a big job. Tender finishes what it's doing and takes no new work | `sudo tender drain` |
+| Let the computer take work again | `sudo tender undrain` |
+| See what Tender has been doing, for example to send to your admin | `tender logs` |
+| Remove the computer from Roundhouse for good | `sudo tender leave` |
+
+## Good to know
+
+- **Your conversations stay private.** Tender never saves what people ask the models or what the models answer.
+- **Updates are handled for you.** Your admin updates Tender from Roundhouse, and if an update goes wrong it undoes itself.
+- **Restarts are fine.** After a restart or a power cut, Tender starts again and brings back the same models.
+- **If Roundhouse goes down**, the computer keeps running the models it already has.

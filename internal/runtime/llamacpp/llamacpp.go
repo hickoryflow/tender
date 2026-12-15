@@ -1,5 +1,5 @@
 // Package llamacpp drives llama.cpp's llama-server: one supervised process per
-// placed model, each on its own 127.0.0.1 port. docs/spikes/llamacpp.md has the
+// placed model, each on its own 127.0.0.1 port. docs/architecture/spikes/llamacpp.md has the
 // findings behind the flags used here.
 package llamacpp
 

@@ -27,7 +27,7 @@ type ModelFile struct {
 // Progress receives download progress in bytes.
 type Progress func(done, total int64)
 
-// Adapter has the eight operations from docs/architecture.md. Every method must
+// Adapter has the eight operations from docs/architecture/overview.md. Every method must
 // be safe to call again after a crash or restart: Load on a model that is
 // already loaded and healthy returns nil, and Unload on a model that is not
 // loaded returns nil.

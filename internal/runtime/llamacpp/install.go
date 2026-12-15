@@ -21,7 +21,7 @@ import (
 
 // PinnedVersion is the llama.cpp build this Tender release installs. Builds
 // ship as GitHub releases tagged bNNNNN; b12977 is the build behind the
-// v1.1.1 release notes. See docs/spikes/llamacpp.md.
+// v1.1.1 release notes. See docs/architecture/spikes/llamacpp.md.
 const PinnedVersion = "b12977"
 
 // archive is one release asset and its SHA-256 from the GitHub release.

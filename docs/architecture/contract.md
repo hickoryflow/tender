@@ -1,0 +1,19 @@
+# Contract with Roundhouse
+
+[`api/openapi.yaml`](../../api/openapi.yaml) defines the whole interface and is the source of truth. Roundhouse keeps an identical copy, so any change goes to both projects together. The Go types in `internal/contract` mirror it, and the mock Roundhouse checks every request against it in tests.
+
+## Calls
+
+| Call | Direction | Purpose |
+| --- | --- | --- |
+| `POST /api/nodes/enroll` | Tender to Roundhouse | Trades a one-time join token and the node's new public key for a node ID and Roundhouse's public key. Also sends the proxy URL Roundhouse should use |
+| `POST /api/nodes/{id}/heartbeat` | Tender to Roundhouse | Reports hardware, runtimes, models and queue depth every 10 seconds. The reply carries the current placement version and any Tender update wanted |
+| `GET /api/nodes/{id}/placement` | Tender to Roundhouse | Fetches the desired models when the placement version changes |
+| `POST /api/nodes/{id}/events` | Tender to Roundhouse | Reports downloads, loads, unloads, drains, rejections and failures |
+| `POST /v1/chat/completions`, `POST /v1/embeddings` | Roundhouse to Tender's proxy | OpenAI-format inference, passed through to the runtime |
+
+## Authentication
+
+- **Control calls** are signed with the node's Ed25519 key. The signature covers the method, path, timestamp and body hash, and Roundhouse refuses a clock skew over 60 seconds. Removing the node's public key in Roundhouse revokes it.
+- **Inference calls** carry a JWT that Roundhouse signs with Ed25519. It names the node and the model, lives at most 60 seconds, and the proxy checks it with the key it received at enrollment, so it keeps working while Roundhouse is down.
+- **Zero retention** is the `no_store` claim inside that token, so it cannot be stripped in transit. The proxy then makes sure nothing about the request reaches disk.

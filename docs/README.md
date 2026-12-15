@@ -1,37 +1,33 @@
-# Tender: project plan
+# Tender docs
 
-Tender is the node client for Roundhouse. It installs and supervises local model runtimes and puts an authenticating proxy in front of them.
+Tender is the node client for Roundhouse. It installs and supervises local model runtimes (llama.cpp, vLLM, MLX) on a machine and puts an authenticating proxy in front of them, so Roundhouse can place models on the machine and send it inference requests.
 
-> Status: planning only. These documents record the agreed plan. No development has started.
+The docs are plain Markdown in three groups.
 
-## Purpose
+## User docs
 
-Tender is a small Go service installed on every machine that serves models. It makes that machine a managed node of [Roundhouse](https://claude.ai/artifact/JcJiTfg1Fn8osQXinGrZnn).
+Plain-language guides for people setting up and living with a node.
 
-### In scope
-
-- Enrolling a machine with a one-time join token
-- Reporting capability and state: memory, runtimes installed, models on disk, models loaded, speed, queue depth and health
-- Carrying out placement: downloading, loading and unloading the models Roundhouse assigns
-- Installing the model runtime, supervising its process and restarting it when it fails
-- Guarding the runtime behind a proxy that accepts only Roundhouse's requests
-- Running as a system service on Linux, WSL and Apple silicon Macs
-
-### Out of scope
-
-- Running inference itself
-- Choosing which models to run
-- Any chat or agent logic
-- A user interface beyond a command line
-- Loading models automatically on demand (planned for a later Roundhouse phase)
-
-## Documents
-
-| Document | Contents |
+| Page | Contents |
 | --- | --- |
-| [decisions.md](decisions.md) | The settled design decisions |
-| [architecture.md](architecture.md) | How Tender fits with Roundhouse, the runtime adapters and the placement loop |
-| [contract.md](contract.md) | The API contract between Tender and Roundhouse |
-| [operations.md](operations.md) | Install, the command line, service setup and updates |
-| [build-phases.md](build-phases.md) | Build phases and when each one is done |
-| [risks.md](risks.md) | Tracked risks and how each is handled |
+| [user/getting-started.md](user/getting-started.md) | What you need and how to connect a computer |
+| [user/everyday-use.md](user/everyday-use.md) | Checking on it, pausing it and removing it |
+
+## Architecture
+
+How Tender works, for people changing it.
+
+| Page | Contents |
+| --- | --- |
+| [architecture/overview.md](architecture/overview.md) | The control loop, proxy, runtime adapters, placement loop, failure handling and updates |
+| [architecture/operations.md](architecture/operations.md) | Commands, config file, file locations and service behaviour |
+| [architecture/contract.md](architecture/contract.md) | The API between Tender and Roundhouse, defined in `api/openapi.yaml` |
+| [architecture/decisions.md](architecture/decisions.md) | Settled design decisions |
+| [architecture/spikes/](architecture/spikes/) | How each runtime and service manager was confirmed to work |
+
+## Plan
+
+| Page | Contents |
+| --- | --- |
+| [plan/build-phases.md](plan/build-phases.md) | Build phases and when each one is done |
+| [plan/risks.md](plan/risks.md) | Tracked risks and how each is handled |
