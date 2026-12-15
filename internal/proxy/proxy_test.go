@@ -216,7 +216,7 @@ func TestRefusesBadTokens(t *testing.T) {
 		"expired":                 with(func(c *contract.InferenceClaims) { c.IssuedAt, c.Expires = now-200, now-100 }),
 		"expires exactly now":     with(func(c *contract.InferenceClaims) { c.IssuedAt, c.Expires = now-60, now }),
 		"no exp":                  with(func(c *contract.InferenceClaims) { c.Expires = 0 }),
-		"lifetime over 120s":      with(func(c *contract.InferenceClaims) { c.Expires = now + 121 }),
+		"lifetime over 60s":       with(func(c *contract.InferenceClaims) { c.Expires = now + 61 }),
 		"wrong audience":          with(func(c *contract.InferenceClaims) { c.Audience = "node-999" }),
 		"wrong issuer":            with(func(c *contract.InferenceClaims) { c.Issuer = "mallory" }),
 		"signed by another key":   signJWT(otherKey, "EdDSA", validClaims("qwen")),
@@ -254,7 +254,7 @@ func TestRefusesBadTokens(t *testing.T) {
 	if resp, body := f.do(PathChatCompletions, valid, `{"model":"qwen"}`); resp.StatusCode != 200 {
 		t.Fatalf("valid token refused: %d %s", resp.StatusCode, body)
 	}
-	almost := with(func(c *contract.InferenceClaims) { c.IssuedAt, c.Expires = now-110, now+5 })
+	almost := with(func(c *contract.InferenceClaims) { c.IssuedAt, c.Expires = now-50, now+5 })
 	if resp, body := f.do(PathChatCompletions, almost, `{"model":"qwen"}`); resp.StatusCode != 200 {
 		t.Fatalf("token with 5s left refused: %d %s", resp.StatusCode, body)
 	}

@@ -16,7 +16,7 @@ import (
 const Issuer = "roundhouse"
 
 // MaxTokenLifetime is the longest exp - iat the contract allows.
-const MaxTokenLifetime = 120 * time.Second
+const MaxTokenLifetime = 60 * time.Second
 
 // ErrInvalidToken is wrapped by every error VerifyToken returns.
 var ErrInvalidToken = errors.New("invalid inference token")

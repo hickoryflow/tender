@@ -1,11 +1,13 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 0.1.0
+  version: 1.0.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
-    Both repositories copy this file. Roundhouse accepts the current and the
-    previous contract version.
+    This file is the source of truth. Roundhouse keeps an identical copy at
+    contracts/tender.openapi.yaml; change both in the same pair of PRs.
+    Roundhouse accepts the current and the previous major version, so nodes
+    can be updated one at a time.
 
     Control calls (/api/nodes/...) go from Tender to Roundhouse. Every control
     call except enroll is signed with the node's Ed25519 private key:
@@ -21,7 +23,7 @@ info:
     (Ed25519) using the key returned at enrollment, and has the claims:
       iss: "roundhouse"
       aud: the node ID
-      exp: at most 120 seconds after iat
+      exp: at most 60 seconds after iat
       iat, jti
       model: the model the request is for
       no_store: true for a zero-retention request
@@ -154,9 +156,9 @@ components:
         application/json:
           schema:
             type: object
-            required: [error]
+            required: [message]
             properties:
-              error: {type: string}
+              message: {type: string, description: Never contains prompt or response content}
   schemas:
     EnrollRequest:
       type: object
@@ -167,6 +169,7 @@ components:
         public_key: {type: string, description: The node's Ed25519 public key, base64}
         hostname: {type: string}
         tender_version: {type: string}
+        proxy_url: {type: string, format: uri, description: Where Roundhouse reaches this node's proxy over the LAN or Tailscale}
     EnrollResponse:
       type: object
       required: [node_id, roundhouse_public_key]
@@ -187,7 +190,7 @@ components:
           properties:
             os: {type: string, enum: [linux, darwin]}
             wsl: {type: boolean}
-            accelerator: {type: string, enum: [none, nvidia, apple]}
+            accelerator: {type: string, enum: [cpu, nvidia, apple]}
             memory_total_mb: {type: integer, minimum: 0}
             memory_free_mb: {type: integer, minimum: 0}
             disk_free_mb: {type: integer, minimum: 0}

@@ -25,7 +25,7 @@ import (
 )
 
 // MaxTokenTTL is the longest inference-token lifetime the contract allows.
-const MaxTokenTTL = 120 * time.Second
+const MaxTokenTTL = 60 * time.Second
 
 const maxBodyBytes = 1 << 20
 
@@ -330,7 +330,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
+	writeJSON(w, status, map[string]string{"message": msg})
 }
 
 func randomHex(n int) string {

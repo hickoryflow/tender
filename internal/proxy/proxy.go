@@ -342,7 +342,7 @@ func withCachePromptOff(body []byte) ([]byte, error) {
 func writeError(w http.ResponseWriter, code int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	json.NewEncoder(w).Encode(map[string]string{"message": msg})
 }
 
 // statusWriter records the status code. Unwrap lets ReverseProxy reach the

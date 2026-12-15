@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "0.1.0"
+const ContractVersion = "1.0.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -27,6 +27,7 @@ type EnrollRequest struct {
 	PublicKey     string `json:"public_key"`
 	Hostname      string `json:"hostname"`
 	TenderVersion string `json:"tender_version"`
+	ProxyURL      string `json:"proxy_url,omitempty"`
 }
 
 type EnrollResponse struct {

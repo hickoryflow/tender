@@ -66,7 +66,7 @@ func TestMintInferenceToken(t *testing.T) {
 	}
 	s.nodes["node_1"] = &node{}
 
-	tok, err := s.MintInferenceToken("node_1", "qwen3", true, 90*time.Second)
+	tok, err := s.MintInferenceToken("node_1", "qwen3", true, 45*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,12 +89,12 @@ func TestMintInferenceToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	if claims.Issuer != "roundhouse" || claims.Audience != "node_1" || claims.Model != "qwen3" || !claims.NoStore ||
-		claims.IssuedAt != now.Unix() || claims.Expires != now.Unix()+90 || claims.ID == "" {
+		claims.IssuedAt != now.Unix() || claims.Expires != now.Unix()+45 || claims.ID == "" {
 		t.Fatalf("claims %+v", claims)
 	}
 
-	if _, err := s.MintInferenceToken("node_1", "qwen3", false, 121*time.Second); err == nil {
-		t.Error("ttl over 120 seconds accepted")
+	if _, err := s.MintInferenceToken("node_1", "qwen3", false, 61*time.Second); err == nil {
+		t.Error("ttl over 60 seconds accepted")
 	}
 	if _, err := s.MintInferenceToken("node_2", "qwen3", false, time.Minute); err != ErrUnknownNode {
 		t.Errorf("unknown node: %v", err)

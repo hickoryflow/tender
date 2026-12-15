@@ -56,13 +56,14 @@ func (e *StatusError) Error() string {
 
 // Enroll exchanges a one-time join token for a node ID and Roundhouse's
 // inference-token key. On success it sets c.NodeID.
-func (c *Client) Enroll(ctx context.Context, token, hostname, tenderVersion string) (contract.EnrollResponse, error) {
+func (c *Client) Enroll(ctx context.Context, token, hostname, tenderVersion, proxyURL string) (contract.EnrollResponse, error) {
 	var resp contract.EnrollResponse
 	req := contract.EnrollRequest{
 		Token:         token,
 		PublicKey:     c.Identity.PublicKeyBase64(),
 		Hostname:      hostname,
 		TenderVersion: tenderVersion,
+		ProxyURL:      proxyURL,
 	}
 	if err := c.do(ctx, http.MethodPost, "/api/nodes/enroll", false, req, http.StatusCreated, &resp); err != nil {
 		return resp, err
@@ -151,10 +152,10 @@ func (c *Client) do(ctx context.Context, method, path string, signed bool, in an
 	}
 	if resp.StatusCode != wantStatus {
 		var e struct {
-			Error string `json:"error"`
+			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(data, &e)
-		return &StatusError{Status: resp.StatusCode, Message: e.Error}
+		return &StatusError{Status: resp.StatusCode, Message: e.Message}
 	}
 	if out == nil {
 		return nil
