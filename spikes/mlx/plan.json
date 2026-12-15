@@ -1,0 +1,34 @@
+{
+  "marker": "ZEBRA-7731",
+  "log_dir": "/tmp/spk-logs",
+  "servers": {
+    "qwen25": {
+      "port": 41001,
+      "cmd": ["/Users/runner/tender-rt/mlx/venv/bin/python", "-I", "-m", "mlx_lm", "server",
+              "--model", "/Users/runner/tender-models/Qwen2.5-0.5B-Instruct-4bit",
+              "--host", "127.0.0.1", "--port", "41001", "--log-level", "CRITICAL"],
+      "env": {"HF_HUB_OFFLINE": "1", "HF_HOME": "/Users/runner/tender-rt/mlx/hf-empty", "HF_HUB_DISABLE_TELEMETRY": "1"},
+      "health": "/health",
+      "model": "default_model"
+    },
+    "qwen3": {
+      "port": 41002,
+      "cmd": ["/Users/runner/tender-rt/mlx/venv/bin/python", "-I", "-m", "mlx_lm", "server",
+              "--model", "/Users/runner/tender-models/Qwen3-0.6B-4bit",
+              "--host", "127.0.0.1", "--port", "41002", "--log-level", "INFO",
+              "--chat-template-args", "{\"enable_thinking\":false}"],
+      "env": {"HF_HUB_OFFLINE": "1", "HF_HOME": "/Users/runner/tender-rt/mlx/hf-empty", "HF_HUB_DISABLE_TELEMETRY": "1"},
+      "health": "/health",
+      "model": "default_model"
+    }
+  },
+  "steps": [
+    "load qwen25", "load qwen25", "test qwen25",
+    "load qwen3", "test qwen3", "test qwen25",
+    "wrongmodel qwen25", "test qwen25",
+    "unload qwen25", "unload qwen25", "test qwen3",
+    "load qwen25", "test qwen25",
+    "kill qwen3", "load qwen3", "test qwen3",
+    "unload qwen3", "unload qwen25"
+  ]
+}
