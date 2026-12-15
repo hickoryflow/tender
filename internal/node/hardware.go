@@ -1,0 +1,100 @@
+package node
+
+import (
+	"bufio"
+	"os"
+	"os/exec"
+	goruntime "runtime"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/hickoryflow/tender/internal/contract"
+	"github.com/hickoryflow/tender/internal/service"
+)
+
+// ReadHardware reports this machine for the heartbeat: OS, accelerator,
+// system memory, and free space on the file system that holds modelDir.
+// Memory is system RAM; GPU memory is not read yet.
+func ReadHardware(modelDir string) contract.Hardware {
+	hw := contract.Hardware{OS: goruntime.GOOS, Accelerator: "cpu"}
+	switch {
+	case goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64":
+		hw.Accelerator = "apple"
+	case fileExists("/proc/driver/nvidia/version"):
+		hw.Accelerator = "nvidia"
+	}
+	if goruntime.GOOS == "linux" {
+		hw.WSL = service.IsWSL()
+		hw.MemoryTotalMB, hw.MemoryFreeMB = linuxMemory()
+	} else {
+		hw.MemoryTotalMB, hw.MemoryFreeMB = darwinMemory()
+	}
+	var st syscall.Statfs_t
+	if syscall.Statfs(modelDir, &st) == nil {
+		hw.DiskFreeMB = int64(st.Bavail) * int64(st.Bsize) >> 20
+	}
+	return hw
+}
+
+// linuxMemory reads MemTotal and MemAvailable from /proc/meminfo.
+func linuxMemory() (total, free int64) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0, 0
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		kb, _ := strconv.ParseInt(fields[1], 10, 64)
+		switch fields[0] {
+		case "MemTotal:":
+			total = kb >> 10
+		case "MemAvailable:":
+			free = kb >> 10
+		}
+	}
+	return total, free
+}
+
+// darwinMemory reads hw.memsize and counts free, inactive and speculative
+// pages from vm_stat as available, as Activity Monitor does.
+func darwinMemory() (total, free int64) {
+	if out, err := exec.Command("sysctl", "-n", "hw.memsize").Output(); err == nil {
+		b, _ := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+		total = b >> 20
+	}
+	out, err := exec.Command("vm_stat").Output()
+	if err != nil {
+		return total, 0
+	}
+	page := int64(4096)
+	var pages int64
+	for _, line := range strings.Split(string(out), "\n") {
+		if i := strings.Index(line, "page size of "); i >= 0 {
+			if n, err := strconv.ParseInt(strings.Fields(line[i+len("page size of "):])[0], 10, 64); err == nil {
+				page = n
+			}
+			continue
+		}
+		name, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch name {
+		case "Pages free", "Pages inactive", "Pages speculative":
+			n, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(val), "."), 10, 64)
+			pages += n
+		}
+	}
+	return total, pages * page >> 20
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}

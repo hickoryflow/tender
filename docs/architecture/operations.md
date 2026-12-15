@@ -7,11 +7,11 @@ Reference for commands, config and files. The plain-language guide is in [../use
 | Command | What it does |
 | --- | --- |
 | `tender join <roundhouse-url> <token> [--proxy-url URL]` | Creates the node key, enrolls, writes the config and state, installs and starts the service. `--proxy-url` sets the address Roundhouse uses to reach the proxy, such as a Tailscale name; it defaults to one derived from `listen` |
-| `tender status` | Connection, placement version, models loaded and queue depth |
+| `tender status` | Connection, placement version, models loaded and queue depth. Needs no root |
 | `tender logs` | Follows the service log (journald or the launchd log). Lifecycle events only |
 | `tender drain` / `tender undrain` | Stops or resumes taking new requests; running requests finish. Heartbeats report `draining` |
-| `tender leave` | Unloads models first (stopping the service leaves runtimes running), then deregisters, uninstalls the service and removes the key |
-| `tender run` | The service entry point: heartbeat loop, proxy and placement loop. Exits 0 on SIGTERM |
+| `tender leave` | Unloads models first (stopping the service leaves runtimes running), then uninstalls the service and removes the key and state file. The contract has no deregister call, so an admin removes the node in Roundhouse. Model files stay in `model_dir` |
+| `tender run` | The service entry point: heartbeat loop, proxy and placement loop. At start it brings back the placement in the state file, adopting runtimes still running. Exits 0 on SIGTERM and leaves runtimes running |
 
 The service uses systemd on Linux and WSL and launchd on macOS, restarts on failure and starts at boot. Runtime processes outlive a Tender restart (`KillMode=process`, `AbandonProcessGroup`) and the new Tender adopts them.
 
@@ -35,5 +35,8 @@ The service uses systemd on Linux and WSL and launchd on macOS, restarts on fail
 | Config file | `/etc/tender/config.json` | `/Library/Application Support/Tender/config.json` |
 | `<data>` | `/var/lib/tender` | `/Library/Application Support/Tender` |
 | Node private key | `<data>/node.key`, readable by root only | same |
+| Status socket, for `tender status` (any user) | `/run/tender/status.sock` | `/var/run/tender/status.sock` |
+| Control socket, for `drain`, `undrain` and `leave` (root only) | `/run/tender/control.sock` | `/var/run/tender/control.sock` |
+| Runtime process logs and pid files | `<data>/llamacpp/` | same |
 
 Set `TENDER_CONFIG` to use a config file somewhere else.

@@ -1,0 +1,555 @@
+// Package placement is the reconcile loop from docs/architecture.md. It makes
+// the models on the node match the placement Roundhouse wants, one safe step at
+// a time, reports an event for each step, and saves the applied placement to
+// the state file so a restart brings the same models back.
+//
+// For each new placement it works out which models to add and remove, checks
+// that the additions fit in memory and on disk (and otherwise rejects the
+// placement and changes nothing), drains and unloads each removed model, then
+// installs the runtime, downloads, loads, health-checks and measures each added
+// model before reporting it ready.
+package placement
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hickoryflow/tender/internal/contract"
+	"github.com/hickoryflow/tender/internal/runtime"
+	"github.com/hickoryflow/tender/internal/state"
+)
+
+// Drainer stops new requests for a model and waits for running ones to end.
+// The proxy implements it.
+type Drainer interface {
+	DrainModel(model string)
+	ResumeModel(model string)
+	Wait(ctx context.Context, model string) error
+}
+
+// Config configures a Loop. Every field but the durations, HTTP and Logger is
+// required.
+type Config struct {
+	Adapters []runtime.Adapter
+	Drainer  Drainer
+	// Report receives each event. It must not block.
+	Report func(contract.Event)
+	// Resources reports free memory and free disk space, in MB, for the fit check.
+	Resources func() (memFreeMB, diskFreeMB int64)
+	// DiskLimitMB caps the total size of model files; 0 means no cap.
+	DiskLimitMB int64
+	// State is the loaded state file; the loop updates its Placement and
+	// Models and saves it to StateFile after each applied placement.
+	State     *state.State
+	StateFile string
+	// DrainTimeout is how long running requests may take to finish before a
+	// removed model is unloaded anyway. Default 2 minutes.
+	DrainTimeout time.Duration
+	// HealthTimeout is how long a loaded model may take to become healthy.
+	// Default 10 minutes, for large models.
+	HealthTimeout time.Duration
+	// HTTP sends the test prompt. Default: a client with a 2-minute timeout.
+	HTTP   *http.Client
+	Logger *slog.Logger
+}
+
+// Loop reconciles the node. Apply, Restore and UnloadAll run one at a time;
+// the status methods are safe to call at any time.
+type Loop struct {
+	cfg      Config
+	adapters map[contract.RuntimeName]runtime.Adapter
+	busy     sync.Mutex // held by Apply, Restore and UnloadAll
+
+	mu      sync.Mutex
+	models  map[string]*model
+	applied int64 // version of the last placement applied
+	handled int64 // version of the last placement applied or rejected
+	closed  bool  // set by UnloadAll; later placements are ignored
+}
+
+type model struct {
+	spec  contract.PlacedModel
+	state contract.ModelState
+	tps   float64
+}
+
+// New returns a loop whose applied version is the one in the state file.
+func New(cfg Config) *Loop {
+	if cfg.DrainTimeout <= 0 {
+		cfg.DrainTimeout = 2 * time.Minute
+	}
+	if cfg.HealthTimeout <= 0 {
+		cfg.HealthTimeout = 10 * time.Minute
+	}
+	if cfg.HTTP == nil {
+		cfg.HTTP = &http.Client{Timeout: 2 * time.Minute}
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	l := &Loop{cfg: cfg, adapters: map[contract.RuntimeName]runtime.Adapter{}, models: map[string]*model{}}
+	for _, a := range cfg.Adapters {
+		l.adapters[a.Name()] = a
+	}
+	if p := cfg.State.Placement; p != nil {
+		l.applied, l.handled = p.Version, p.Version
+	}
+	return l
+}
+
+// Applied is the version of the placement the node has applied, for the heartbeat.
+func (l *Loop) Applied() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.applied
+}
+
+// Handled is the version of the last placement applied or rejected. A
+// heartbeat reply with another version means there is a placement to fetch.
+func (l *Loop) Handled() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.handled
+}
+
+// Loaded lists the placed models and their state, for the heartbeat.
+func (l *Loop) Loaded() []contract.LoadedModel {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := []contract.LoadedModel{}
+	for name, m := range l.models {
+		out = append(out, contract.LoadedModel{
+			Model: name, Runtime: m.spec.Runtime, Context: m.spec.Context,
+			TokensPerSecond: m.tps, State: m.state,
+		})
+	}
+	slices.SortFunc(out, func(a, b contract.LoadedModel) int { return strings.Compare(a.Model, b.Model) })
+	return out
+}
+
+// Endpoint is the proxy's lookup: the local base URL of a model that is ready
+// or draining. A draining model stays routable so the proxy can answer 503
+// for it while its running requests finish.
+func (l *Loop) Endpoint(name string) (string, bool) {
+	l.mu.Lock()
+	m := l.models[name]
+	ok := m != nil && (m.state == contract.StateReady || m.state == contract.StateDraining)
+	var ad runtime.Adapter
+	if ok {
+		ad = l.adapters[m.spec.Runtime]
+	}
+	l.mu.Unlock()
+	if ad == nil {
+		return "", false
+	}
+	return ad.Endpoint(name)
+}
+
+// ModelFailed marks a model failed after its runtime gave up restarting it.
+// It stays failed until the placement changes.
+func (l *Loop) ModelFailed(name, detail string) {
+	l.mu.Lock()
+	m := l.models[name]
+	if m == nil || m.state == contract.StateFailed {
+		l.mu.Unlock()
+		return
+	}
+	m.state, m.tps = contract.StateFailed, 0
+	rt := m.spec.Runtime
+	l.mu.Unlock()
+	l.cfg.Logger.Error("placement: model failed", "model", name, "detail", detail)
+	l.report(contract.Event{Type: contract.EventFailed, Model: name, Runtime: rt, Detail: detail})
+}
+
+// Apply makes the node match p. A placement that does not fit is reported as
+// rejected and changes nothing. A model that fails to come up is reported and
+// marked failed; the rest of the placement still applies. Apply returns an
+// error only when ctx ends or the state file cannot be saved.
+func (l *Loop) Apply(ctx context.Context, p contract.Placement) error {
+	return l.apply(ctx, p, true)
+}
+
+// Restore brings back the placement saved in the state file, as after a
+// restart or reboot. It skips the fit check: the models fitted when they were
+// applied, and runtimes a previous Tender left running already use memory.
+func (l *Loop) Restore(ctx context.Context) error {
+	if l.cfg.State.Placement == nil {
+		return nil
+	}
+	return l.apply(ctx, *l.cfg.State.Placement, false)
+}
+
+// UnloadAll drains and unloads every model and ignores later placements, for
+// `tender leave`.
+func (l *Loop) UnloadAll(ctx context.Context) error {
+	l.busy.Lock()
+	defer l.busy.Unlock()
+	l.mu.Lock()
+	l.closed = true
+	names := make([]string, 0, len(l.models))
+	for name := range l.models {
+		names = append(names, name)
+	}
+	l.mu.Unlock()
+	slices.Sort(names)
+	for _, name := range names {
+		if err := l.remove(ctx, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) error {
+	l.busy.Lock()
+	defer l.busy.Unlock()
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
+	cur := map[string]model{}
+	for name, m := range l.models {
+		cur[name] = *m
+	}
+	l.mu.Unlock()
+
+	// A failed model is removed and added again, so a new placement retries it.
+	want := map[string]contract.PlacedModel{}
+	var add []contract.PlacedModel
+	for _, m := range p.Models {
+		if _, dup := want[m.Model]; dup {
+			continue
+		}
+		want[m.Model] = m
+		if c, ok := cur[m.Model]; !ok || c.state == contract.StateFailed || !same(c.spec, m) {
+			add = append(add, m)
+		}
+	}
+	var remove []string
+	for name, c := range cur {
+		if w, ok := want[name]; !ok || c.state == contract.StateFailed || !same(c.spec, w) {
+			remove = append(remove, name)
+		}
+	}
+	slices.Sort(remove)
+
+	if check {
+		if reason := l.fit(ctx, add, remove, cur); reason != "" {
+			l.cfg.Logger.Warn("placement: rejected", "version", p.Version, "reason", reason)
+			l.report(contract.Event{Type: contract.EventPlacementRejected, PlacementVersion: p.Version, Detail: reason})
+			l.mu.Lock()
+			l.handled = p.Version
+			l.mu.Unlock()
+			return nil
+		}
+	}
+	l.cfg.Logger.Info("placement: applying", "version", p.Version, "add", len(add), "remove", len(remove))
+	for _, name := range remove {
+		if err := l.remove(ctx, name); err != nil {
+			return err
+		}
+	}
+	for _, m := range add {
+		if err := l.add(ctx, m); err != nil {
+			return err
+		}
+	}
+
+	saved := contract.Placement{Version: p.Version, Models: slices.Clone(p.Models)}
+	l.cfg.State.Placement = &saved
+	l.cfg.State.Models = l.inventory(ctx)
+	if err := state.Save(l.cfg.StateFile, l.cfg.State); err != nil {
+		return fmt.Errorf("placement: saving state: %w", err)
+	}
+	l.mu.Lock()
+	l.applied, l.handled = p.Version, p.Version
+	l.mu.Unlock()
+	l.report(contract.Event{Type: contract.EventPlacementApplied, PlacementVersion: p.Version})
+	l.cfg.Logger.Info("placement: applied", "version", p.Version)
+	return nil
+}
+
+// same reports whether a running model can stay as it is under the new spec.
+// Source is a short-lived link that changes on every fetch, so it is ignored.
+func same(a, b contract.PlacedModel) bool {
+	return a.Runtime == b.Runtime && a.RuntimeVersion == b.RuntimeVersion &&
+		strings.EqualFold(a.SHA256, b.SHA256) && a.Context == b.Context
+}
+
+// fit returns why the additions do not fit, or "" when they do. Memory that
+// removed models hold counts as free, since they are unloaded first. Removed
+// models' files stay on disk.
+func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []string, cur map[string]model) string {
+	if len(add) == 0 {
+		return ""
+	}
+	for _, m := range add {
+		if l.adapters[m.Runtime] == nil {
+			return fmt.Sprintf("model %s needs runtime %s, which this node does not support", m.Model, m.Runtime)
+		}
+	}
+	memFree, diskFree := l.cfg.Resources()
+	var needMem, freed int64
+	for _, m := range add {
+		needMem += m.MemoryMB
+	}
+	for _, name := range remove {
+		if cur[name].state != contract.StateFailed {
+			freed += cur[name].spec.MemoryMB
+		}
+	}
+	if needMem > memFree+freed {
+		return fmt.Sprintf("needs %d MB of memory; %d MB is free and %d MB would be freed", needMem, memFree, freed)
+	}
+	var needDisk, usedDisk int64
+	files := map[string]runtime.ModelFile{}
+	for _, ad := range l.adapters {
+		list, _ := ad.ListModels(ctx)
+		for _, f := range list {
+			files[f.Model] = f
+			usedDisk += f.Bytes >> 20
+		}
+	}
+	for _, m := range add {
+		if f, ok := files[m.Model]; !ok || !strings.EqualFold(f.SHA256, m.SHA256) {
+			needDisk += m.SizeMB
+		}
+	}
+	if needDisk > diskFree {
+		return fmt.Sprintf("needs %d MB of disk for downloads; %d MB is free", needDisk, diskFree)
+	}
+	if l.cfg.DiskLimitMB > 0 && usedDisk+needDisk > l.cfg.DiskLimitMB {
+		return fmt.Sprintf("needs %d MB of disk for downloads; models already use %d MB of the %d MB limit", needDisk, usedDisk, l.cfg.DiskLimitMB)
+	}
+	return ""
+}
+
+// remove drains a model, waits up to DrainTimeout for its running requests,
+// then unloads it. It returns an error only when ctx ends.
+func (l *Loop) remove(ctx context.Context, name string) error {
+	l.mu.Lock()
+	m := l.models[name]
+	spec, wasFailed := m.spec, m.state == contract.StateFailed
+	m.state = contract.StateDraining
+	l.mu.Unlock()
+
+	if !wasFailed {
+		l.report(contract.Event{Type: contract.EventDraining, Model: name, Runtime: spec.Runtime})
+		l.cfg.Drainer.DrainModel(name)
+		wctx, cancel := context.WithTimeout(ctx, l.cfg.DrainTimeout)
+		err := l.cfg.Drainer.Wait(wctx, name)
+		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			l.cfg.Logger.Warn("placement: drain time limit reached, unloading with requests running", "model", name, "limit", l.cfg.DrainTimeout)
+		}
+	}
+	defer l.cfg.Drainer.ResumeModel(name)
+	if ad := l.adapters[spec.Runtime]; ad != nil {
+		if err := ad.Unload(ctx, name); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			l.mu.Lock()
+			m.state = contract.StateFailed
+			l.mu.Unlock()
+			l.report(contract.Event{Type: contract.EventFailed, Model: name, Runtime: spec.Runtime, Detail: "unload: " + err.Error()})
+			return nil
+		}
+	}
+	l.mu.Lock()
+	delete(l.models, name)
+	l.mu.Unlock()
+	l.report(contract.Event{Type: contract.EventUnloaded, Model: name, Runtime: spec.Runtime})
+	l.cfg.Logger.Info("placement: unloaded", "model", name)
+	return nil
+}
+
+// add brings one model up. A failure is reported and leaves the model marked
+// failed; add returns an error only when ctx ends.
+func (l *Loop) add(ctx context.Context, m contract.PlacedModel) error {
+	l.mu.Lock()
+	l.models[m.Model] = &model{spec: m, state: contract.StateLoading}
+	l.mu.Unlock()
+	err := l.bringUp(ctx, m)
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	l.cfg.Logger.Error("placement: model failed", "model", m.Model, "error", err)
+	l.mu.Lock()
+	l.models[m.Model].state = contract.StateFailed
+	l.mu.Unlock()
+	l.report(contract.Event{Type: contract.EventFailed, Model: m.Model, Runtime: m.Runtime, Detail: err.Error()})
+	if ad := l.adapters[m.Runtime]; ad != nil {
+		_ = ad.Unload(context.Background(), m.Model)
+	}
+	return nil
+}
+
+func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
+	ad := l.adapters[m.Runtime]
+	if ad == nil {
+		return fmt.Errorf("runtime %s is not supported on this node", m.Runtime)
+	}
+	inst, ok, err := ad.Detect(ctx)
+	if err != nil {
+		return fmt.Errorf("detecting %s: %w", m.Runtime, err)
+	}
+	if !ok || inst.Version != m.RuntimeVersion {
+		if err := ad.Install(ctx, m.RuntimeVersion, m.RuntimeSource); err != nil {
+			return fmt.Errorf("installing %s %s: %w", m.Runtime, m.RuntimeVersion, err)
+		}
+		l.report(contract.Event{Type: contract.EventRuntimeInstalled, Runtime: m.Runtime, Detail: m.RuntimeVersion})
+	}
+
+	if !l.onDisk(ctx, ad, m) {
+		last := int64(-1)
+		err := ad.Download(ctx, m, func(done, total int64) {
+			// One event per tenth of the file, or per 256 MB when the size is unknown.
+			step := done >> 28
+			if total > 0 {
+				step = done * 10 / total
+			}
+			if step != last {
+				last = step
+				l.report(contract.Event{Type: contract.EventDownloadProgress, Model: m.Model, Runtime: m.Runtime, BytesDone: done, BytesTotal: total})
+			}
+		})
+		if err != nil {
+			return fmt.Errorf("downloading: %w", err)
+		}
+	}
+
+	if err := ad.Load(ctx, m); err != nil {
+		return fmt.Errorf("loading: %w", err)
+	}
+	l.report(contract.Event{Type: contract.EventLoaded, Model: m.Model, Runtime: m.Runtime})
+	if err := l.waitHealthy(ctx, ad, m.Model); err != nil {
+		return err
+	}
+	tps, err := l.testPrompt(ctx, ad, m.Model)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	mm := l.models[m.Model]
+	mm.state, mm.tps = contract.StateReady, tps
+	l.mu.Unlock()
+	l.report(contract.Event{Type: contract.EventReady, Model: m.Model, Runtime: m.Runtime, TokensPerSecond: tps})
+	l.cfg.Logger.Info("placement: ready", "model", m.Model, "tokens_per_second", tps)
+	return nil
+}
+
+func (l *Loop) onDisk(ctx context.Context, ad runtime.Adapter, m contract.PlacedModel) bool {
+	list, err := ad.ListModels(ctx)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(list, func(f runtime.ModelFile) bool {
+		return f.Model == m.Model && strings.EqualFold(f.SHA256, m.SHA256)
+	})
+}
+
+func (l *Loop) waitHealthy(ctx context.Context, ad runtime.Adapter, name string) error {
+	deadline := time.Now().Add(l.cfg.HealthTimeout)
+	for {
+		err := ad.Health(ctx, name)
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("not healthy after %v: %w", l.cfg.HealthTimeout, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+// testPrompt sends one short chat completion straight to the runtime and
+// returns tokens per second. It prefers the generation rate llama.cpp reports
+// in timings, which leaves out prompt processing, and otherwise divides the
+// completion tokens by the wall time. Nothing from the reply is logged.
+func (l *Loop) testPrompt(ctx context.Context, ad runtime.Adapter, name string) (float64, error) {
+	base, ok := ad.Endpoint(name)
+	if !ok {
+		return 0, fmt.Errorf("test prompt: model has no endpoint")
+	}
+	body, _ := json.Marshal(map[string]any{
+		"model":      name,
+		"messages":   []map[string]string{{"role": "user", "content": "Count from 1 to 20."}},
+		"max_tokens": 32,
+		"stream":     false,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
+	resp, err := l.cfg.HTTP.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("test prompt: %w", err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Usage struct {
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
+		Timings struct {
+			PredictedPerSecond float64 `json:"predicted_per_second"`
+		} `json:"timings"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&out)
+	elapsed := time.Since(start)
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("test prompt: runtime replied %s", resp.Status)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("test prompt: reply is not JSON")
+	}
+	if out.Timings.PredictedPerSecond > 0 {
+		return out.Timings.PredictedPerSecond, nil
+	}
+	if out.Usage.CompletionTokens > 0 && elapsed > 0 {
+		return float64(out.Usage.CompletionTokens) / elapsed.Seconds(), nil
+	}
+	return 0, fmt.Errorf("test prompt: runtime generated no tokens")
+}
+
+// inventory lists the model files on disk across runtimes, for the state file.
+func (l *Loop) inventory(ctx context.Context) []state.Model {
+	out := []state.Model{}
+	for _, ad := range l.adapters {
+		list, err := ad.ListModels(ctx)
+		if err != nil {
+			continue
+		}
+		for _, f := range list {
+			out = append(out, state.Model{Model: f.Model, Runtime: ad.Name(), Path: f.Path, SHA256: f.SHA256, Bytes: f.Bytes})
+		}
+	}
+	slices.SortFunc(out, func(a, b state.Model) int { return strings.Compare(a.Model, b.Model) })
+	return out
+}
+
+func (l *Loop) report(e contract.Event) {
+	e.At = time.Now().UTC()
+	l.cfg.Report(e)
+}

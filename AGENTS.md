@@ -15,6 +15,7 @@ Tender is the Go node client for Roundhouse. Start at `docs/README.md`; `docs/pl
 | `internal/runtime` | The `Adapter` interface; one subpackage per runtime (`llamacpp`, `vllm`, `mlx`) |
 | `internal/download` | Resumable, checksum-verified downloads from the model cache |
 | `internal/placement` | The reconcile loop |
+| `internal/node` | The running node: heartbeat loop, proxy, placement loop and the local status and control sockets |
 | `internal/config`, `internal/state` | Config file and the local state file |
 | `internal/service` | systemd and launchd install |
 | `cmd/tender` | The command line |
