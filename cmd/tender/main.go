@@ -28,7 +28,9 @@ import (
 	"github.com/hickoryflow/tender/internal/node"
 	"github.com/hickoryflow/tender/internal/runtime"
 	"github.com/hickoryflow/tender/internal/runtime/llamacpp"
+	"github.com/hickoryflow/tender/internal/runtime/mlx"
 	"github.com/hickoryflow/tender/internal/runtime/supervise"
+	"github.com/hickoryflow/tender/internal/runtime/vllm"
 	"github.com/hickoryflow/tender/internal/service"
 	"github.com/hickoryflow/tender/internal/state"
 )
@@ -89,13 +91,41 @@ func loadAll() (config.Config, *state.State, error) {
 	return cfg, st, err
 }
 
-func newAdapter(cfg config.Config, onEvent func(string, supervise.Event)) *llamacpp.Adapter {
-	return llamacpp.New(llamacpp.Config{
-		RuntimeDir: cfg.RuntimesDir,
-		ModelDir:   cfg.ModelDir,
-		StateDir:   filepath.Dir(cfg.StateFile),
-		OnEvent:    onEvent,
-	})
+// adapters is the set of runtimes this machine can run: llama.cpp everywhere,
+// vLLM on Linux with the NVIDIA driver loaded, MLX on Apple silicon. The
+// placement loop picks one per model from the placement's runtime. rewrite is
+// the proxy's body rewrite, set when MLX is among them.
+type adapters struct {
+	list    []runtime.Adapter
+	rewrite func(model string, body map[string]json.RawMessage)
+}
+
+func newAdapters(cfg config.Config, onEvent func(string, supervise.Event)) adapters {
+	stateDir := filepath.Dir(cfg.StateFile)
+	ads := adapters{list: []runtime.Adapter{llamacpp.New(llamacpp.Config{
+		RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent,
+	})}}
+	switch {
+	case goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64":
+		m := mlx.New(mlx.Config{RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent})
+		ads.list = append(ads.list, m)
+		ads.rewrite = m.RewriteRequest
+	case goruntime.GOOS == "linux" && fileExists("/proc/driver/nvidia/version"):
+		ads.list = append(ads.list, vllm.New(vllm.Config{RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent}))
+	}
+	return ads
+}
+
+// detach leaves every runtime server running for the next Tender to adopt.
+func (a adapters) detach() {
+	for _, ad := range a.list {
+		ad.(interface{ Detach() }).Detach()
+	}
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func join(args []string) error {
@@ -352,7 +382,7 @@ func leave(args []string) error {
 		}
 	}
 	// Catch anything still running, such as when the service was down.
-	ad := newAdapter(cfg, nil)
+	ads := newAdapters(cfg, nil)
 	ctx := context.Background()
 	names := map[string]bool{}
 	if st.Placement != nil {
@@ -360,14 +390,18 @@ func leave(args []string) error {
 			names[m.Model] = true
 		}
 	}
-	if files, err := ad.ListModels(ctx); err == nil {
-		for _, f := range files {
-			names[f.Model] = true
+	for _, ad := range ads.list {
+		if files, err := ad.ListModels(ctx); err == nil {
+			for _, f := range files {
+				names[f.Model] = true
+			}
 		}
 	}
-	for name := range names {
-		if err := ad.Unload(ctx, name); err != nil {
-			return fmt.Errorf("unloading %s: %w", name, err)
+	for _, ad := range ads.list {
+		for name := range names {
+			if err := ad.Unload(ctx, name); err != nil {
+				return fmt.Errorf("unloading %s: %w", name, err)
+			}
 		}
 	}
 
@@ -415,7 +449,7 @@ func run(args []string) error {
 	}
 
 	var n *node.Node
-	ad := newAdapter(cfg, func(model string, e supervise.Event) {
+	ads := newAdapters(cfg, func(model string, e supervise.Event) {
 		switch e.Kind {
 		case supervise.EventCrashed:
 			logger.Warn("runtime crashed; restarting", "model", model, "crashes", e.Crashes, "error", e.Err)
@@ -423,12 +457,13 @@ func run(args []string) error {
 			n.ModelFailed(model, fmt.Sprintf("runtime crashed %d times: %v", e.Crashes, e.Err))
 		}
 	})
-	defer ad.Detach() // runtimes keep serving; the next Tender adopts them
+	defer ads.detach() // runtimes keep serving; the next Tender adopts them
 
 	ncfg := node.Config{
 		Client:        control.New(cfg.RoundhouseURL, id, st.NodeID),
 		RoundhouseKey: key,
-		Adapters:      []runtime.Adapter{ad},
+		Adapters:      ads.list,
+		Rewrite:       ads.rewrite,
 		State:         st,
 		StateFile:     cfg.StateFile,
 		TenderVersion: version,
