@@ -315,8 +315,9 @@ func (p *Process) adopt() (pid int, exited <-chan error, ok bool) {
 	if err != nil || pf.PID <= 0 || pf.Start == "" {
 		return 0, nil, false
 	}
-	if start, err := startTime(pf.PID); err != nil || start != pf.Start {
-		return 0, nil, false // gone, or the pid now belongs to another process
+	if !recordedAlive(pf) {
+		os.Remove(p.spec.PIDFile)
+		return 0, nil, false
 	}
 	ch := watch(pf.PID, pf.Start, p.release)
 	if pf.Path == p.spec.Path && slices.Equal(pf.Args, p.spec.Args) {
@@ -338,10 +339,28 @@ func StopRecorded(pidFile string, timeout time.Duration) {
 	if err != nil {
 		return
 	}
-	if start, err := startTime(pf.PID); err == nil && pf.PID > 0 && start == pf.Start {
+	if pf.PID > 0 && recordedAlive(pf) {
 		stopGroup(pf.PID, watch(pf.PID, pf.Start, nil), timeout)
 	}
 	os.Remove(pidFile)
+}
+
+// recordedAlive reports whether the process in pf is still running. When its
+// leader is gone, as after a crash while Tender was down, it kills what is
+// left of its process group: the pid cannot be reused while that group has
+// members, so any member is an orphan of the recorded process. When the pid
+// runs again with another start time, it and its group belong to another
+// program and are left alone.
+func recordedAlive(pf pidFile) bool {
+	if pf.PID <= 0 || pf.Start == "" {
+		return false
+	}
+	start, err := startTime(pf.PID)
+	if err == nil {
+		return start == pf.Start
+	}
+	killGroup(pf.PID)
+	return false
 }
 
 // stopGroup stops the process group that pid leads: SIGTERM to the group,

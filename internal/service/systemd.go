@@ -124,6 +124,15 @@ func (systemd) Start(name string) error {
 	return err
 }
 
+// Restart signals only Tender (KillMode=process), so runtimes keep running.
+func (systemd) Restart(name string) error {
+	if err := needRoot(); err != nil {
+		return err
+	}
+	_, err := systemctl("restart", name+".service")
+	return err
+}
+
 func (systemd) Stop(name string) error {
 	if err := needRoot(); err != nil {
 		return err

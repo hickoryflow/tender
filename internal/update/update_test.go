@@ -1,0 +1,128 @@
+package update
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hickoryflow/tender/internal/contract"
+)
+
+func devKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	b, err := os.ReadFile("testdata/dev-release.key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ed25519.NewKeyFromSeed(seed)
+}
+
+// An update is installed only with a valid release signature, and a new
+// binary that sends no healthy heartbeat in time is replaced by the previous
+// one, which reports the rollback once and refuses that version again.
+func TestUpdateSignatureAndRollback(t *testing.T) {
+	key := devKey(t)
+	newBin := []byte("#!new tender 2.0")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(newBin) }))
+	defer srv.Close()
+	sum := sha256.Sum256(newBin)
+	good := base64.StdEncoding.EncodeToString(ed25519.Sign(key, newBin))
+	_, otherKey, _ := ed25519.GenerateKey(nil)
+	forged := base64.StdEncoding.EncodeToString(ed25519.Sign(otherKey, newBin))
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "tender")
+	if err := os.WriteFile(bin, []byte("#!old tender 1.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spawned := 0
+	newUpdater := func(version string) *Updater {
+		return &Updater{
+			Key: key.Public().(ed25519.PublicKey), Binary: bin, Dir: dir, Version: version,
+			Probation: 50 * time.Millisecond,
+			Spawn:     func(string) error { spawned++; return nil },
+			Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+	}
+	upd := contract.TenderUpdate{Source: srv.URL, SHA256: hex.EncodeToString(sum[:])}
+	ctx := context.Background()
+
+	// A signature from another key, such as one a compromised Roundhouse
+	// made, is refused and leaves nothing behind.
+	old := newUpdater("1.0")
+	upd.Signature = forged
+	if _, err := old.Fetch(ctx, "2.0", upd); err == nil {
+		t.Fatal("Fetch accepted a binary signed with another key")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "updates", "tender-2.0")); !os.IsNotExist(err) {
+		t.Fatal("refused binary left on disk")
+	}
+	if _, err := (&Updater{Binary: bin, Dir: dir, Version: "1.0"}).Fetch(ctx, "2.0", upd); err == nil {
+		t.Fatal("a build without a release key accepted an update")
+	}
+
+	// A good signature installs, keeping the old binary for rollback.
+	upd.Signature = good
+	path, err := old.Fetch(ctx, "2.0", upd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Install(path, "2.0"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(bin); string(b) != string(newBin) || spawned != 1 {
+		t.Fatalf("after Install: binary %q, watchdogs %d", b, spawned)
+	}
+
+	// The new binary never sends a healthy heartbeat: the watchdog restores
+	// the old binary and restarts the service.
+	restarts := 0
+	if err := Watchdog(dir, func() error { restarts++; return nil }, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(bin); string(b) != "#!old tender 1.0" || restarts != 1 {
+		t.Fatalf("after rollback: binary %q, restarts %d", b, restarts)
+	}
+	back := newUpdater("1.0")
+	if ev := back.Resume(); len(ev) != 1 || ev[0].Type != contract.EventFailed || !strings.Contains(ev[0].Detail, "rolled back") {
+		t.Fatalf("first Resume after rollback = %+v, want one failed event", ev)
+	}
+	if ev := back.Resume(); len(ev) != 0 {
+		t.Fatalf("rollback reported twice: %+v", ev)
+	}
+	if !back.Blocked("2.0") || back.Blocked("2.1") {
+		t.Fatal("want 2.0 blocked after its rollback and 2.1 allowed")
+	}
+
+	// A new binary that sends a healthy heartbeat keeps its place.
+	path, err = back.Fetch(ctx, "2.1", upd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := back.Install(path, "2.1"); err != nil {
+		t.Fatal(err)
+	}
+	newUpdater("2.1").Healthy()
+	time.Sleep(100 * time.Millisecond) // past the probation
+	if err := Watchdog(dir, func() error { restarts++; return nil }, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(bin); string(b) != string(newBin) || restarts != 1 {
+		t.Fatalf("healthy update was rolled back: binary %q, restarts %d", b, restarts)
+	}
+}

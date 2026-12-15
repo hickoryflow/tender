@@ -43,6 +43,8 @@ type Manager interface {
 	Start(name string) error
 	// Stop stops the service until the next Start or boot.
 	Stop(name string) error
+	// Restart stops the running service process and starts it again.
+	Restart(name string) error
 	Status(name string) (Status, error)
 }
 

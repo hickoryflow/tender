@@ -76,9 +76,10 @@ type Loop struct {
 }
 
 type model struct {
-	spec  contract.PlacedModel
-	state contract.ModelState
-	tps   float64
+	spec       contract.PlacedModel
+	state      contract.ModelState
+	tps        float64
+	restarting bool // a ready model whose runtime crashed and is coming back
 }
 
 // New returns a loop whose applied version is the one in the state file.
@@ -153,6 +154,60 @@ func (l *Loop) Endpoint(name string) (string, bool) {
 	return ad.Endpoint(name)
 }
 
+// ModelCrashed records that a model's runtime process exited and is being
+// restarted. A ready model goes back to loading, so the proxy and Roundhouse
+// stop routing to it until ModelRestarted finds it healthy again.
+func (l *Loop) ModelCrashed(name, detail string) {
+	l.mu.Lock()
+	m := l.models[name]
+	if m == nil || m.state == contract.StateFailed || m.state == contract.StateDraining {
+		l.mu.Unlock()
+		return
+	}
+	if m.state == contract.StateReady {
+		m.state, m.restarting = contract.StateLoading, true
+	}
+	rt := m.spec.Runtime
+	l.mu.Unlock()
+	l.cfg.Logger.Warn("placement: runtime crashed; restarting", "model", name, "detail", detail)
+	l.report(contract.Event{Type: contract.EventFailed, Model: name, Runtime: rt, Detail: detail})
+}
+
+// ModelRestarted records that a crashed model's runtime process is running
+// again. In the background it waits for the model to pass its health check,
+// then reports it ready. A model that never becomes healthy is marked failed.
+// It does nothing for a model that was still loading when it crashed, since
+// the placement loop is already waiting for that one.
+func (l *Loop) ModelRestarted(name string) {
+	l.mu.Lock()
+	m := l.models[name]
+	if m == nil || !m.restarting {
+		l.mu.Unlock()
+		return
+	}
+	ad := l.adapters[m.spec.Runtime]
+	l.mu.Unlock()
+	go func() {
+		err := l.waitHealthy(context.Background(), ad, name)
+		l.mu.Lock()
+		cur := l.models[name] == m && m.restarting && m.state == contract.StateLoading
+		if cur && err == nil {
+			m.state, m.restarting = contract.StateReady, false
+		}
+		spec, tps := m.spec, m.tps
+		l.mu.Unlock()
+		switch {
+		case !cur:
+		case err == nil:
+			l.cfg.Logger.Info("placement: ready again after a runtime crash", "model", name)
+			l.report(contract.Event{Type: contract.EventReady, Model: name, Runtime: spec.Runtime, TokensPerSecond: tps})
+		default:
+			l.ModelFailed(name, "not healthy after a runtime restart: "+err.Error())
+			_ = ad.Unload(context.Background(), name)
+		}
+	}()
+}
+
 // ModelFailed marks a model failed after its runtime gave up restarting it.
 // It stays failed until the placement changes.
 func (l *Loop) ModelFailed(name, detail string) {
@@ -162,7 +217,7 @@ func (l *Loop) ModelFailed(name, detail string) {
 		l.mu.Unlock()
 		return
 	}
-	m.state, m.tps = contract.StateFailed, 0
+	m.state, m.tps, m.restarting = contract.StateFailed, 0, false
 	rt := m.spec.Runtime
 	l.mu.Unlock()
 	l.cfg.Logger.Error("placement: model failed", "model", name, "detail", detail)
@@ -389,11 +444,15 @@ func (l *Loop) add(ctx context.Context, m contract.PlacedModel) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	l.cfg.Logger.Error("placement: model failed", "model", m.Model, "error", err)
 	l.mu.Lock()
-	l.models[m.Model].state = contract.StateFailed
+	mm := l.models[m.Model]
+	already := mm.state == contract.StateFailed // the runtime gave up while loading
+	mm.state = contract.StateFailed
 	l.mu.Unlock()
-	l.report(contract.Event{Type: contract.EventFailed, Model: m.Model, Runtime: m.Runtime, Detail: err.Error()})
+	if !already {
+		l.cfg.Logger.Error("placement: model failed", "model", m.Model, "error", err)
+		l.report(contract.Event{Type: contract.EventFailed, Model: m.Model, Runtime: m.Runtime, Detail: err.Error()})
+	}
 	if ad := l.adapters[m.Runtime]; ad != nil {
 		_ = ad.Unload(context.Background(), m.Model)
 	}
@@ -464,9 +523,18 @@ func (l *Loop) onDisk(ctx context.Context, ad runtime.Adapter, m contract.Placed
 	})
 }
 
+// waitHealthy polls the model's health check until it passes, the model is
+// marked failed (its runtime gave up restarting) or HealthTimeout passes.
 func (l *Loop) waitHealthy(ctx context.Context, ad runtime.Adapter, name string) error {
 	deadline := time.Now().Add(l.cfg.HealthTimeout)
 	for {
+		l.mu.Lock()
+		m := l.models[name]
+		failed := m == nil || m.state == contract.StateFailed
+		l.mu.Unlock()
+		if failed {
+			return fmt.Errorf("runtime failed while loading")
+		}
 		err := ad.Health(ctx, name)
 		if err == nil {
 			return nil

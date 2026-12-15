@@ -4,6 +4,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -33,10 +35,25 @@ import (
 	"github.com/hickoryflow/tender/internal/runtime/vllm"
 	"github.com/hickoryflow/tender/internal/service"
 	"github.com/hickoryflow/tender/internal/state"
+	"github.com/hickoryflow/tender/internal/update"
 )
 
-// version is set at build time with -ldflags "-X main.version=...".
-var version = "dev"
+// version and releaseKey are set at build time with -ldflags
+// "-X main.version=... -X main.releaseKey=...". releaseKey is the base64
+// Ed25519 public key that signs releases; a build without one refuses updates.
+// scripts/release.sh sets both.
+var (
+	version    = "dev"
+	releaseKey = ""
+)
+
+// maxCrashes is how many runtime crashes in a row mark a model failed:
+// supervise's default, which every adapter uses.
+const maxCrashes = 3
+
+// exitUpdated is the exit code after an update. It is not 0, so systemd
+// (Restart=on-failure) and launchd (KeepAlive) start the new binary.
+const exitUpdated = 75
 
 const usage = `usage: tender <command>
 
@@ -59,13 +76,18 @@ func main() {
 	cmds := map[string]func([]string) error{
 		"join": join, "status": status, "logs": logs, "drain": drain,
 		"undrain": undrain, "leave": leave, "run": run,
+		update.WatchdogCommand: watchdog,
 	}
 	cmd, ok := cmds[os.Args[1]]
 	if !ok {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	if err := cmd(os.Args[2:]); err != nil {
+	err := cmd(os.Args[2:])
+	if errors.Is(err, node.ErrUpdated) {
+		os.Exit(exitUpdated)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "tender %s: %v\n", os.Args[1], err)
 		os.Exit(1)
 	}
@@ -408,7 +430,8 @@ func leave(args []string) error {
 	if err := mgr.Uninstall(service.DefaultName); err != nil {
 		return err
 	}
-	for _, f := range []string{cfg.KeyFile(), cfg.StateFile} {
+	// update.json and the previous binary would let a later Tender roll back.
+	for _, f := range []string{cfg.KeyFile(), cfg.StateFile, update.MarkerPath(filepath.Dir(cfg.StateFile))} {
 		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -452,7 +475,11 @@ func run(args []string) error {
 	ads := newAdapters(cfg, func(model string, e supervise.Event) {
 		switch e.Kind {
 		case supervise.EventCrashed:
-			logger.Warn("runtime crashed; restarting", "model", model, "crashes", e.Crashes, "error", e.Err)
+			if e.Crashes < maxCrashes {
+				n.ModelCrashed(model, fmt.Sprintf("runtime crashed (%d of %d allowed); restarting: %v", e.Crashes, maxCrashes, e.Err))
+			}
+		case supervise.EventStarted:
+			n.ModelRestarted(model) // only acts after a crash
 		case supervise.EventFailed:
 			n.ModelFailed(model, fmt.Sprintf("runtime crashed %d times: %v", e.Crashes, e.Err))
 		}
@@ -469,8 +496,21 @@ func run(args []string) error {
 		TenderVersion: version,
 		Listen:        cfg.Listen,
 		Hardware:      func() contract.Hardware { return node.ReadHardware(cfg.ModelDir) },
+		GPUFreeMB:     func() int64 { _, free := node.NvidiaMemory(); return free },
 		DiskLimitMB:   cfg.DiskLimitGB * 1024,
 		Logger:        logger,
+	}
+	if exe, err := os.Executable(); err == nil {
+		if exe, err = filepath.EvalSymlinks(exe); err == nil {
+			key, _ := base64.StdEncoding.DecodeString(releaseKey)
+			ncfg.Updater = &update.Updater{
+				Key:     ed25519.PublicKey(key),
+				Binary:  exe,
+				Dir:     filepath.Dir(cfg.StateFile),
+				Version: version,
+				Logger:  logger,
+			}
+		}
 	}
 	if err := os.MkdirAll(socketDir(), 0o755); err == nil {
 		ncfg.StatusSocket, ncfg.ControlSocket = statusSocket(), controlSocket()
@@ -482,4 +522,22 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	return n.Run(ctx)
+}
+
+// watchdog runs from the previous binary during an update's probation and
+// rolls the update back when the new binary sends no healthy heartbeat in
+// time. The updating Tender starts it; see internal/update.
+func watchdog(args []string) error {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	cfg, err := config.Load(config.DefaultPath())
+	if err != nil {
+		return err
+	}
+	return update.Watchdog(filepath.Dir(cfg.StateFile), func() error {
+		mgr, err := service.New()
+		if err != nil {
+			return err
+		}
+		return mgr.Restart(service.DefaultName)
+	}, logger)
 }

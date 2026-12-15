@@ -2,11 +2,15 @@ package node_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,6 +26,7 @@ import (
 	"github.com/hickoryflow/tender/internal/runtime"
 	"github.com/hickoryflow/tender/internal/runtime/runtimetest"
 	"github.com/hickoryflow/tender/internal/state"
+	"github.com/hickoryflow/tender/internal/update"
 )
 
 // TestPlacementEndToEnd runs a node against the mock Roundhouse, which checks
@@ -64,7 +69,7 @@ func TestPlacementEndToEnd(t *testing.T) {
 
 	fake := runtimetest.New(contract.LlamaCpp)
 	defer fake.Close()
-	stop, proxyURL := startNode(t, client, st, stateFile, fake)
+	stop, proxyURL, _ := startNode(t, client, st, stateFile, fake, nil)
 
 	model := func(name string, memMB int64) contract.PlacedModel {
 		return contract.PlacedModel{
@@ -171,7 +176,7 @@ func TestPlacementEndToEnd(t *testing.T) {
 	if st2.Placement == nil || st2.Placement.Version != v3 {
 		t.Fatalf("saved placement = %+v, want version %d", st2.Placement, v3)
 	}
-	stop2, proxyURL2 := startNode(t, client, st2, stateFile, rebooted)
+	stop2, proxyURL2, _ := startNode(t, client, st2, stateFile, rebooted, nil)
 	defer stop2()
 	waitFor(t, "beta serving after restart", func() bool {
 		code, _ := infer(t, mock, nodeID, proxyURL2, "beta")
@@ -182,9 +187,141 @@ func TestPlacementEndToEnd(t *testing.T) {
 	}
 }
 
+// TestCrashOutageAndUpdate covers Phase 5: a runtime crash takes the model
+// out of service until its runtime is back and healthy, while Roundhouse is
+// unreachable and the proxy keeps accepting valid tokens; the events wait and
+// arrive once Roundhouse answers; three crashes leave the model failed until
+// the next placement; and an update the mock serves is verified, drained for
+// and installed, ending Run so the service manager starts the new binary.
+func TestCrashOutageAndUpdate(t *testing.T) {
+	c, err := mockroundhouse.LoadContract("../../api/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock, err := mockroundhouse.New(mockroundhouse.Options{Contract: c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var down atomic.Bool
+	rh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			http.Error(w, `{"message":"down"}`, http.StatusServiceUnavailable)
+			return
+		}
+		mock.ServeHTTP(w, r)
+	}))
+	defer rh.Close()
+	id, _ := identity.Generate()
+	client := control.New(rh.URL, id, "")
+	enr, err := client.Enroll(context.Background(), mock.IssueJoinToken(), "test-node", "0.0.0-test", "http://127.0.0.1:8740")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID := enr.NodeID
+	dir := t.TempDir()
+	st := &state.State{NodeID: nodeID, RoundhousePublicKey: enr.RoundhousePublicKey}
+
+	b, err := os.ReadFile("../update/testdata/dev-release.key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+	releaseKey := ed25519.NewKeyFromSeed(seed)
+	bin := filepath.Join(dir, "tender")
+	os.WriteFile(bin, []byte("old"), 0o755)
+	upd := &update.Updater{Key: releaseKey.Public().(ed25519.PublicKey), Binary: bin, Dir: dir, Version: "0.0.0-test",
+		Spawn: func(string) error { return nil }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	fake := runtimetest.New(contract.LlamaCpp)
+	defer fake.Close()
+	stop, proxyURL, n := startNode(t, client, st, filepath.Join(dir, "state.json"), fake, upd)
+	defer stop()
+	alpha := contract.PlacedModel{
+		Model: "alpha", Runtime: contract.LlamaCpp, RuntimeVersion: "b1",
+		Source: "https://cache.example/alpha", SHA256: strings.Repeat("ab", 32), SizeMB: 10, Context: 4096, MemoryMB: 1000,
+	}
+	if _, err := mock.SetPlacement(nodeID, []contract.PlacedModel{alpha}); err != nil {
+		t.Fatal(err)
+	}
+	serving := func() bool { code, _ := infer(t, mock, nodeID, proxyURL, "alpha"); return code == http.StatusOK }
+	waitFor(t, "alpha serving", serving)
+	state := func() contract.ModelState { return n.Status().Models[0].State }
+
+	// A crash during an outage: no requests until the runtime is back.
+	down.Store(true)
+	waitFor(t, "the node to see the outage", func() bool { return !n.Status().Connected })
+	before := len(mock.Events(nodeID))
+	n.ModelCrashed("alpha", "runtime crashed (1 of 3 allowed); restarting")
+	if serving() || state() != contract.StateLoading {
+		t.Fatalf("crashed model: serving %v, state %s; want refused and loading", serving(), state())
+	}
+	n.ModelRestarted("alpha")
+	waitFor(t, "alpha serving again during the outage", serving)
+	n.ModelFailed("alpha", "runtime crashed 3 times")
+	if serving() || state() != contract.StateFailed {
+		t.Fatalf("failed model: serving %v, state %s", serving(), state())
+	}
+
+	// Roundhouse comes back: the queued events arrive in order and the
+	// heartbeat reports the failure.
+	down.Store(false)
+	waitFor(t, "queued events after the outage", func() bool { return len(mock.Events(nodeID)) >= before+3 })
+	var got []string
+	for _, e := range mock.Events(nodeID)[before:] {
+		got = append(got, string(e.Type)+":"+e.Detail)
+	}
+	want := []string{"failed:runtime crashed (1 of 3 allowed); restarting", "ready:", "failed:runtime crashed 3 times"}
+	if !slices.Equal(got[:3], want) {
+		t.Fatalf("events after the outage = %q, want %q", got, want)
+	}
+	waitFor(t, "a heartbeat with alpha failed and the runtime unhealthy", func() bool {
+		hbs := mock.Heartbeats(nodeID)
+		hb := hbs[len(hbs)-1]
+		return len(hb.ModelsLoaded) == 1 && hb.ModelsLoaded[0].State == contract.StateFailed && len(hb.Runtimes) == 1 && !hb.Runtimes[0].Healthy
+	})
+
+	// It stays failed until the placement changes, then it is retried.
+	time.Sleep(200 * time.Millisecond)
+	if state() != contract.StateFailed {
+		t.Fatalf("failed model came back without a placement change: %s", state())
+	}
+	if _, err := mock.SetPlacement(nodeID, []contract.PlacedModel{alpha}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "alpha serving after the next placement", serving)
+
+	// An update with a forged signature is refused; a signed one is
+	// installed after the drain and ends Run.
+	newBin := []byte("new tender")
+	_, forger, _ := ed25519.GenerateKey(nil)
+	mock.SetTenderUpdate(nodeID, "0.0.1-test", newBin, base64.StdEncoding.EncodeToString(ed25519.Sign(forger, newBin)))
+	waitFor(t, "the forged update reported", func() bool {
+		return slices.ContainsFunc(mock.Events(nodeID), func(e contract.Event) bool {
+			return e.Type == contract.EventFailed && strings.Contains(e.Detail, "signature")
+		})
+	})
+	if b, _ := os.ReadFile(bin); string(b) != "old" || !serving() {
+		t.Fatal("a forged update changed the binary or stopped serving")
+	}
+	// The node waits updateRetry before trying 0.0.1-test again, so the
+	// signed release goes out as another version.
+	mock.SetTenderUpdate(nodeID, "0.0.2-test", newBin, base64.StdEncoding.EncodeToString(ed25519.Sign(releaseKey, newBin)))
+	waitFor(t, "the update installed", func() bool { b, _ := os.ReadFile(bin); return string(b) == "new tender" })
+	waitFor(t, "Run to end so the service manager starts the new binary", func() bool {
+		code, _ := infer(t, mock, nodeID, proxyURL, "alpha")
+		return code == 0
+	})
+	if m, err := update.ReadMarker(dir); err != nil || m.State != update.Pending || m.To != "0.0.2-test" {
+		t.Fatalf("update marker = %+v, %v; want pending for 0.0.2-test", m, err)
+	}
+	if !fake.Loaded("alpha") {
+		t.Fatal("the update unloaded alpha; the new Tender should adopt it")
+	}
+}
+
 // startNode runs a node in the background and returns a function that stops
-// it and waits for Run to return, and the proxy's base URL.
-func startNode(t *testing.T, client *control.Client, st *state.State, stateFile string, ad runtime.Adapter) (func(), string) {
+// it and waits for Run to return, the proxy's base URL and the node.
+func startNode(t *testing.T, client *control.Client, st *state.State, stateFile string, ad runtime.Adapter, upd *update.Updater) (func(), string, *node.Node) {
 	t.Helper()
 	key, err := st.RoundhouseKey()
 	if err != nil {
@@ -207,6 +344,8 @@ func startNode(t *testing.T, client *control.Client, st *state.State, stateFile 
 		},
 		Interval:      50 * time.Millisecond,
 		HealthTimeout: 5 * time.Second,
+		DrainTimeout:  5 * time.Second,
+		Updater:       upd,
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -219,10 +358,10 @@ func startNode(t *testing.T, client *control.Client, st *state.State, stateFile 
 		}
 		stopped = true
 		cancel()
-		if err := <-exited; err != nil {
+		if err := <-exited; err != nil && !(upd != nil && errors.Is(err, node.ErrUpdated)) {
 			t.Errorf("Run returned %v, want nil on shutdown", err)
 		}
-	}, "http://" + ln.Addr().String()
+	}, "http://" + ln.Addr().String(), n
 }
 
 // infer sends a streaming chat request for model through the proxy with a
