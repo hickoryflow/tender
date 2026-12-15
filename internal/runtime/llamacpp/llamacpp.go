@@ -1,0 +1,345 @@
+// Package llamacpp drives llama.cpp's llama-server: one supervised process per
+// placed model, each on its own 127.0.0.1 port. docs/spikes/llamacpp.md has the
+// findings behind the flags used here.
+package llamacpp
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hickoryflow/tender/internal/contract"
+	"github.com/hickoryflow/tender/internal/download"
+	rt "github.com/hickoryflow/tender/internal/runtime"
+	"github.com/hickoryflow/tender/internal/runtime/supervise"
+)
+
+// Config says where the adapter keeps its files.
+type Config struct {
+	RuntimeDir string // installs go in RuntimeDir/llamacpp/<version>
+	ModelDir   string // GGUF files, one per model
+	StateDir   string // pid and log files of the server processes
+	HTTPClient *http.Client
+	// Accelerator forces "cpu", "cuda" or "metal"; empty picks one for the machine.
+	Accelerator string
+	// Supervise tunes restarts. OnEvent there is replaced by the one below.
+	Supervise supervise.Options
+	// OnEvent, when set, receives each server process's lifecycle events.
+	OnEvent func(model string, e supervise.Event)
+}
+
+// Adapter implements runtime.Adapter for llama.cpp.
+type Adapter struct {
+	cfg   Config
+	mu    sync.Mutex
+	procs map[string]*server
+}
+
+type server struct {
+	proc *supervise.Process
+	port int
+	args []string
+}
+
+var _ rt.Adapter = (*Adapter)(nil)
+
+func New(cfg Config) *Adapter {
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = http.DefaultClient
+	}
+	return &Adapter{cfg: cfg, procs: map[string]*server{}}
+}
+
+func (a *Adapter) Name() contract.RuntimeName { return contract.LlamaCpp }
+
+// modelFile maps a model name, which may contain slashes, to its file.
+func (a *Adapter) modelFile(model string) (string, error) {
+	name := strings.ReplaceAll(model, "/", "--")
+	if model == "" || !filepath.IsLocal(name) || strings.ContainsAny(name, `\`) {
+		return "", fmt.Errorf("llamacpp: bad model name %q", model)
+	}
+	return filepath.Join(a.cfg.ModelDir, name+".gguf"), nil
+}
+
+// ListModels lists the verified GGUF files in ModelDir. The checksum comes
+// from the .sha256 file Download writes next to each model.
+func (a *Adapter) ListModels(ctx context.Context) ([]rt.ModelFile, error) {
+	paths, err := filepath.Glob(filepath.Join(a.cfg.ModelDir, "*.gguf"))
+	if err != nil {
+		return nil, err
+	}
+	var out []rt.ModelFile
+	for _, p := range paths {
+		fi, err := os.Stat(p)
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		sum, _ := os.ReadFile(p + ".sha256")
+		out = append(out, rt.ModelFile{
+			Model:  strings.ReplaceAll(strings.TrimSuffix(filepath.Base(p), ".gguf"), "--", "/"),
+			Path:   p,
+			SHA256: strings.TrimSpace(string(sum)),
+			Bytes:  fi.Size(),
+		})
+	}
+	return out, nil
+}
+
+func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress rt.Progress) error {
+	path, err := a.modelFile(m.Model)
+	if err != nil {
+		return err
+	}
+	if err := download.Fetch(ctx, a.cfg.HTTPClient, m.Source, path, m.SHA256, progress); err != nil {
+		return err
+	}
+	return os.WriteFile(path+".sha256", []byte(strings.ToLower(m.SHA256)+"\n"), 0o644)
+}
+
+// serverArgs is the llama-server command line for one model. It keeps prompts
+// off disk and out of logs:
+//   - --log-verbosity 2 logs warnings and errors only, so no per-request lines;
+//   - --cache-ram 0 turns off the prompt cache that holds idle slots' prompts;
+//   - --no-slots turns off /slots, which shows prompts of running requests;
+//   - --slot-save-path, --lookup-cache-dynamic, --log-file and
+//     --log-prompts-dir are never passed, so nothing is written to disk;
+//   - --offline stops llama-server from reaching the network.
+func serverArgs(modelPath, model string, port, ctxSize int) []string {
+	args := []string{
+		"--model", modelPath,
+		"--alias", model,
+		"--host", "127.0.0.1",
+		"--port", strconv.Itoa(port),
+		"--offline",
+		"--no-ui",
+		"--no-slots",
+		"--cache-ram", "0",
+		"--log-verbosity", "2",
+		"--log-colors", "off",
+	}
+	if ctxSize > 0 {
+		args = append(args, "--ctx-size", strconv.Itoa(ctxSize))
+	}
+	return args
+}
+
+// serverEnv is Tender's environment without LLAMA_* and HF_* variables, since
+// llama-server reads every option from LLAMA_ARG_* variables too, such as
+// LLAMA_ARG_LOG_FILE and LLAMA_ARG_SLOT_SAVE_PATH.
+func serverEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "LLAMA_") && !strings.HasPrefix(kv, "HF_") {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
+// spec builds the process spec for model on the given runtime version, or on
+// the newest installed one when version is empty.
+func (a *Adapter) spec(model, version string, args []string) (supervise.Spec, error) {
+	inst, ok, err := a.Detect(context.Background())
+	if version != "" {
+		inst.Dir = filepath.Join(a.installRoot(), version)
+		_, err = readMarker(inst.Dir)
+		ok = err == nil
+		err = nil
+	}
+	if err != nil {
+		return supervise.Spec{}, err
+	}
+	if !ok {
+		return supervise.Spec{}, fmt.Errorf("llamacpp: runtime %q is not installed", version)
+	}
+	dir := filepath.Join(a.cfg.StateDir, "llamacpp")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return supervise.Spec{}, err
+	}
+	base := filepath.Join(dir, strings.ReplaceAll(model, "/", "--"))
+	return supervise.Spec{
+		Path:    filepath.Join(inst.Dir, "llama-server"),
+		Args:    args,
+		Env:     serverEnv(),
+		Dir:     inst.Dir,
+		LogFile: base + ".log",
+		PIDFile: base + ".pid",
+	}, nil
+}
+
+// Load starts llama-server for m, or adopts the one a previous Tender left
+// running, and returns once it accepts connections. The model may still be
+// loading then; Health reports when it is ready.
+func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
+	path, err := a.modelFile(m.Model)
+	if err != nil {
+		return err
+	}
+	if !fileExists(path) {
+		return fmt.Errorf("llamacpp: model %s is not downloaded", m.Model)
+	}
+
+	a.mu.Lock()
+	s := a.procs[m.Model]
+	a.mu.Unlock()
+	if s != nil {
+		st := s.proc.State()
+		if (st == supervise.Running || st == supervise.Restarting) && slices.Equal(s.args, serverArgs(path, m.Model, s.port, m.Context)) {
+			return waitListening(ctx, s)
+		}
+		if err := a.Unload(ctx, m.Model); err != nil {
+			return err
+		}
+	}
+
+	// Reuse the port in the pid file so a process left running by the
+	// previous Tender has the same arguments and is adopted.
+	port := 0
+	if s, err := a.spec(m.Model, m.RuntimeVersion, nil); err == nil {
+		if _, args, err := supervise.ReadPIDFile(s.PIDFile); err == nil {
+			if i := slices.Index(args, "--port"); i >= 0 && i+1 < len(args) {
+				port, _ = strconv.Atoi(args[i+1])
+			}
+		}
+	}
+	if port == 0 {
+		if port, err = freePort(); err != nil {
+			return err
+		}
+	}
+	args := serverArgs(path, m.Model, port, m.Context)
+	spec, err := a.spec(m.Model, m.RuntimeVersion, args)
+	if err != nil {
+		return err
+	}
+	opts := a.cfg.Supervise
+	model := m.Model
+	opts.OnEvent = func(e supervise.Event) {
+		if a.cfg.OnEvent != nil {
+			a.cfg.OnEvent(model, e)
+		}
+	}
+	proc, err := supervise.Start(spec, opts)
+	if err != nil {
+		return err
+	}
+	s = &server{proc: proc, port: port, args: args}
+	a.mu.Lock()
+	a.procs[m.Model] = s
+	a.mu.Unlock()
+	if err := waitListening(ctx, s); err != nil {
+		a.Unload(context.Background(), m.Model)
+		return fmt.Errorf("llamacpp: %s: %w (log: %s)", m.Model, err, spec.LogFile)
+	}
+	return nil
+}
+
+func waitListening(ctx context.Context, s *server) error {
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(s.port))
+	for {
+		if s.proc.State() == supervise.Running {
+			if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+				c.Close()
+				return nil
+			}
+		}
+		select {
+		case <-s.proc.Done():
+			return fmt.Errorf("llama-server %s", s.proc.State())
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// Unload stops the model's llama-server, including one a previous Tender left
+// running that this one has not adopted yet.
+func (a *Adapter) Unload(ctx context.Context, model string) error {
+	a.mu.Lock()
+	s := a.procs[model]
+	delete(a.procs, model)
+	a.mu.Unlock()
+	if s != nil {
+		s.proc.Stop()
+		return nil
+	}
+	spec, err := a.spec(model, "", nil)
+	if err != nil {
+		return nil // not installed, so nothing can be running
+	}
+	path, args, err := supervise.ReadPIDFile(spec.PIDFile)
+	if err != nil {
+		return nil
+	}
+	spec.Path, spec.Args = path, args
+	proc, err := supervise.Start(spec, a.cfg.Supervise)
+	if err != nil {
+		return err
+	}
+	proc.Stop()
+	return nil
+}
+
+// Detach stops supervising every server and leaves them running, for the next
+// Tender to adopt. Tender calls it when it exits for an update or restart.
+func (a *Adapter) Detach() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for model, s := range a.procs {
+		s.proc.Detach()
+		delete(a.procs, model)
+	}
+}
+
+// Health returns nil once llama-server reports the model loaded. It answers
+// 503 while the model is still loading.
+func (a *Adapter) Health(ctx context.Context, model string) error {
+	base, ok := a.Endpoint(model)
+	if !ok {
+		return fmt.Errorf("llamacpp: %s is not loaded", model)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("llamacpp: %s health: %w", model, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("llamacpp: %s health: %s", model, resp.Status)
+	}
+	return nil
+}
+
+func (a *Adapter) Endpoint(model string) (string, bool) {
+	a.mu.Lock()
+	s := a.procs[model]
+	a.mu.Unlock()
+	if s == nil {
+		return "", false
+	}
+	if st := s.proc.State(); st != supervise.Running && st != supervise.Restarting {
+		return "", false
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", s.port), true
+}
+
+func freePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
