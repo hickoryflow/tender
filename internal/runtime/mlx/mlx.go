@@ -98,7 +98,7 @@ func preflight(ctx context.Context) error {
 // Install installs mlx-lm into RuntimeDir/mlx/<version> and checks that MLX
 // finds a Metal GPU. source is not supported yet: mlx-lm is a set of Python
 // wheels, not one package.
-func (a *Adapter) Install(ctx context.Context, version, source string) error {
+func (a *Adapter) Install(ctx context.Context, version, source, sourceSHA256 string) error {
 	if err := preflight(ctx); err != nil {
 		return err
 	}

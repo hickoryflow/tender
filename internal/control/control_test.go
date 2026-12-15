@@ -132,9 +132,9 @@ func TestEnrollHeartbeatPlacementEventsMatchContract(t *testing.T) {
 	// An admin change shows up as a new version in the next heartbeat reply.
 	placed := []contract.PlacedModel{{
 		Model: "qwen3-coder-30b", Runtime: contract.LlamaCpp, RuntimeVersion: "b5000",
-		RuntimeSource: "https://roundhouse.internal/cache/llamacpp-b5000?sig=x",
-		Source:        "https://roundhouse.internal/cache/qwen3-coder-30b?expires=1&sig=x",
-		SHA256:        "abc", SizeMB: 18000, Context: 32768, MemoryMB: 24000,
+		RuntimeSource: "https://roundhouse.internal/cache/llamacpp-b5000?sig=x", RuntimeSHA256: "def",
+		Source: "https://roundhouse.internal/cache/qwen3-coder-30b?expires=1&sig=x",
+		SHA256: "abc", SizeMB: 18000, Context: 32768, MemoryMB: 24000,
 	}}
 	if _, err := mock.SetPlacement(client.NodeID, placed); err != nil {
 		t.Fatal(err)

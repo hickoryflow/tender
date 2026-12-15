@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.1.0"
+const ContractVersion = "1.2.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -100,6 +100,7 @@ type PlacedModel struct {
 	Runtime        RuntimeName `json:"runtime"`
 	RuntimeVersion string      `json:"runtime_version"`
 	RuntimeSource  string      `json:"runtime_source,omitempty"`
+	RuntimeSHA256  string      `json:"runtime_sha256,omitempty"`
 	Source         string      `json:"source"`
 	SHA256         string      `json:"sha256"`
 	SizeMB         int64       `json:"size_mb,omitempty"`

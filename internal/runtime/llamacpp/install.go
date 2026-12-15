@@ -80,17 +80,23 @@ func (a *Adapter) accelerator() string {
 func (a *Adapter) installRoot() string { return filepath.Join(a.cfg.RuntimeDir, "llamacpp") }
 
 // Install downloads, verifies and unpacks the pinned build into
-// RuntimeDir/llamacpp/<version>. With source set, the archive comes from that
-// signed cache link instead of GitHub and must still match the pinned checksum.
-func (a *Adapter) Install(ctx context.Context, version, source string) error {
+// RuntimeDir/llamacpp/<version>. With source set, Tender downloads that one
+// package from Roundhouse's cache instead of the GitHub archives, and verifies
+// it against sourceSHA256, since Roundhouse builds it (merging the CUDA build's
+// two archives into one).
+func (a *Adapter) Install(ctx context.Context, version, source, sourceSHA256 string) error {
 	accel := a.accelerator()
 	key := runtime.GOOS + "/" + runtime.GOARCH + "/" + accel
 	v, ok := pins[version][key]
 	if !ok {
 		return fmt.Errorf("llamacpp: no pinned build of %q for %s", version, key)
 	}
-	if source != "" && len(v.archives) > 1 {
-		return fmt.Errorf("llamacpp: the %s build needs %d archives but the placement has one runtime_source", accel, len(v.archives))
+	archives := v.archives
+	if source != "" {
+		if sourceSHA256 == "" {
+			return fmt.Errorf("llamacpp: the placement has a runtime_source but no runtime_sha256")
+		}
+		archives = []archive{{"llama-" + version + "-" + accel + "-package.tar.gz", sourceSHA256}}
 	}
 	dir := filepath.Join(a.installRoot(), version)
 	if m, err := readMarker(dir); err == nil && m.Accelerator == accel {
@@ -106,7 +112,7 @@ func (a *Adapter) Install(ctx context.Context, version, source string) error {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	for _, ar := range v.archives {
+	for _, ar := range archives {
 		url := releaseURL + version + "/" + ar.name
 		if source != "" {
 			url = source
@@ -143,7 +149,7 @@ func (a *Adapter) Install(ctx context.Context, version, source string) error {
 	if err := os.Rename(tmp, dir); err != nil {
 		return err
 	}
-	for _, ar := range v.archives {
+	for _, ar := range archives {
 		os.Remove(filepath.Join(dlDir, ar.name))
 	}
 	return nil

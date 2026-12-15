@@ -67,6 +67,7 @@ Each server process leads its own process group. On unload, and after a crash be
 
 - Tender installs each runtime itself, at a version pinned by the Tender release.
 - It uses a release binary where the runtime publishes one, and an isolated Python environment or a container where it does not.
+- When a placement carries `runtime_source`, Tender installs that one package from Roundhouse's cache instead and verifies it against `runtime_sha256`. Roundhouse builds these packages, such as the CUDA llama.cpp build merged from two upstream archives.
 - GPU drivers must already be installed. Tender reports a clear error when they are missing.
 - Phase 0 confirms how each runtime loads and unloads a model before its adapter is written, because these interfaces change between releases.
 

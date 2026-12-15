@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.1.0
+  version: 1.2.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -270,12 +270,14 @@ components:
     PlacedModel:
       type: object
       required: [model, runtime, runtime_version, source, sha256, context, memory_mb]
+      dependentRequired: {runtime_source: [runtime_sha256]}
       additionalProperties: false
       properties:
         model: {type: string}
         runtime: {$ref: '#/components/schemas/RuntimeName'}
         runtime_version: {type: string}
         runtime_source: {type: string, format: uri, description: "Signed cache link to the runtime package, when the node must install it"}
+        runtime_sha256: {type: string, description: "Hex SHA-256 of the package at runtime_source. Required with runtime_source; Tender refuses a package that does not match"}
         source: {type: string, format: uri, description: Short-lived signed link into Roundhouse's model cache}
         sha256: {type: string}
         size_mb: {type: integer, minimum: 0}

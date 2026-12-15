@@ -82,6 +82,6 @@ In memory:
 
 ## Open points
 
-- `runtime_source` in the contract is one link, but the CUDA build needs two archives. `Install` with a source refuses CUDA for now. Roundhouse should either serve the two archives merged into one package, or the contract should carry a list of links.
+- `runtime_source` is one link, but the CUDA build is two upstream archives. Roundhouse's cache serves them merged into one package, and the placement's `runtime_sha256` (contract v1.2.0) is what Tender verifies it against.
 - A crashed server restarts on the same port. If another process takes that port in the meantime, the restarts fail and the model is marked failed.
 - I did not run the CUDA build on a GPU or the macOS build on a Mac.

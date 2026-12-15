@@ -410,7 +410,7 @@ func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
 		return fmt.Errorf("detecting %s: %w", m.Runtime, err)
 	}
 	if !ok || inst.Version != m.RuntimeVersion {
-		if err := ad.Install(ctx, m.RuntimeVersion, m.RuntimeSource); err != nil {
+		if err := ad.Install(ctx, m.RuntimeVersion, m.RuntimeSource, m.RuntimeSHA256); err != nil {
 			return fmt.Errorf("installing %s %s: %w", m.Runtime, m.RuntimeVersion, err)
 		}
 		l.report(contract.Event{Type: contract.EventRuntimeInstalled, Runtime: m.Runtime, Detail: m.RuntimeVersion})

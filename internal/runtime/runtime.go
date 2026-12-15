@@ -34,10 +34,11 @@ type Progress func(done, total int64)
 type Adapter interface {
 	Name() contract.RuntimeName
 
-	// Install installs the pinned runtime version into its own directory,
-	// from source (a signed cache link) when given. It reports a clear error
-	// when GPU drivers the runtime needs are missing.
-	Install(ctx context.Context, version, source string) error
+	// Install installs the pinned runtime version into its own directory.
+	// When source (a signed cache link) is given, it downloads that one
+	// package instead and verifies it against sourceSHA256. It reports a clear
+	// error when GPU drivers the runtime needs are missing.
+	Install(ctx context.Context, version, source, sourceSHA256 string) error
 	// Detect reports the installed runtime, or ok=false when none is installed.
 	Detect(ctx context.Context) (inst Install, ok bool, err error)
 	// ListModels lists the models on disk that this runtime can load.

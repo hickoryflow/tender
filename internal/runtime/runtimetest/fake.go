@@ -102,7 +102,7 @@ func (f *Fake) Loaded(model string) bool {
 
 func (f *Fake) Name() contract.RuntimeName { return f.name }
 
-func (f *Fake) Install(ctx context.Context, version, source string) error {
+func (f *Fake) Install(ctx context.Context, version, source, sourceSHA256 string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.installed = version
