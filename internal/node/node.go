@@ -12,6 +12,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"github.com/hickoryflow/tender/internal/proxy"
 	"github.com/hickoryflow/tender/internal/runtime"
 	"github.com/hickoryflow/tender/internal/state"
+	"github.com/hickoryflow/tender/internal/update"
 )
 
 // DefaultInterval is the heartbeat period from docs/decisions.md.
@@ -33,6 +35,13 @@ const DefaultInterval = 10 * time.Second
 
 // maxQueuedEvents bounds the events kept while Roundhouse is unreachable.
 const maxQueuedEvents = 1000
+
+// updateRetry is how long the node waits before it tries a failed update again.
+const updateRetry = 10 * time.Minute
+
+// ErrUpdated is what Run returns after it installed a new Tender binary. The
+// caller exits non-zero so the service manager starts the new binary.
+var ErrUpdated = errors.New("node: updated; restart to run the new binary")
 
 // Config configures a Node.
 type Config struct {
@@ -55,8 +64,15 @@ type Config struct {
 	ControlSocket string
 
 	// Hardware reports the machine; it also feeds the placement fit check.
-	Hardware    func() contract.Hardware
+	Hardware func() contract.Hardware
+	// GPUFreeMB, when set, reports free memory on discrete GPUs, which the fit
+	// check adds to free system memory. Apple silicon has none: its unified
+	// memory is the system memory Hardware reports.
+	GPUFreeMB   func() int64
 	DiskLimitMB int64
+
+	// Updater, when set, applies the Tender updates heartbeat replies ask for.
+	Updater *update.Updater
 
 	Interval      time.Duration // default DefaultInterval
 	DrainTimeout  time.Duration // see placement.Config
@@ -72,6 +88,11 @@ type Node struct {
 	loop   *placement.Loop
 	wanted chan int64
 	kick   chan struct{}
+	done   chan struct{} // closed after an update is installed, to end Run
+
+	upMu       sync.Mutex
+	updating   bool
+	upFailedAt map[string]time.Time
 
 	evMu   sync.Mutex
 	events []contract.Event
@@ -102,10 +123,12 @@ func New(cfg Config) *Node {
 		cfg.Logger = slog.Default()
 	}
 	n := &Node{
-		cfg:    cfg,
-		log:    cfg.Logger,
-		wanted: make(chan int64, 1),
-		kick:   make(chan struct{}, 1),
+		cfg:        cfg,
+		log:        cfg.Logger,
+		wanted:     make(chan int64, 1),
+		kick:       make(chan struct{}, 1),
+		done:       make(chan struct{}),
+		upFailedAt: map[string]time.Time{},
 	}
 	n.loop = placement.New(placement.Config{
 		Adapters: cfg.Adapters,
@@ -113,7 +136,11 @@ func New(cfg Config) *Node {
 		Report:   n.report,
 		Resources: func() (int64, int64) {
 			hw := cfg.Hardware()
-			return hw.MemoryFreeMB, hw.DiskFreeMB
+			mem := hw.MemoryFreeMB
+			if cfg.GPUFreeMB != nil {
+				mem += cfg.GPUFreeMB()
+			}
+			return mem, hw.DiskFreeMB
 		},
 		DiskLimitMB:   cfg.DiskLimitMB,
 		State:         cfg.State,
@@ -139,13 +166,23 @@ func (d proxyDrainer) DrainModel(m string)                      { d.n.proxy.Drai
 func (d proxyDrainer) ResumeModel(m string)                     { d.n.proxy.ResumeModel(m) }
 func (d proxyDrainer) Wait(ctx context.Context, m string) error { return d.n.proxy.Wait(ctx, m) }
 
-// ModelFailed marks a model failed, such as after its runtime process crashed
-// too often. It does not block.
-func (n *Node) ModelFailed(model, detail string) { n.loop.ModelFailed(model, detail) }
+// ModelCrashed reports that a model's runtime process exited and is being
+// restarted; the model takes no requests until ModelRestarted finds it
+// healthy. ModelFailed marks a model failed, such as after its runtime process
+// crashed too often, until the placement changes. None of them block.
+func (n *Node) ModelCrashed(model, detail string) { n.loop.ModelCrashed(model, detail) }
+func (n *Node) ModelRestarted(model string)       { n.loop.ModelRestarted(model) }
+func (n *Node) ModelFailed(model, detail string)  { n.loop.ModelFailed(model, detail) }
 
-// Run serves until ctx ends, then stops the proxy and returns nil. Runtime
-// processes keep running; the caller detaches them for the next Tender.
+// Run serves until ctx ends, then stops the proxy and returns nil, or
+// ErrUpdated after it installed a new Tender binary. Runtime processes keep
+// running; the caller detaches them for the next Tender.
 func (n *Node) Run(ctx context.Context) error {
+	if n.cfg.Updater != nil {
+		for _, e := range n.cfg.Updater.Resume() {
+			n.report(e)
+		}
+	}
 	ln := n.cfg.ProxyListener
 	if ln == nil {
 		var err error
@@ -179,6 +216,8 @@ func (n *Node) Run(ctx context.Context) error {
 		defer os.Remove(sock.path)
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); n.placementWorker(ctx) }()
@@ -186,15 +225,19 @@ func (n *Node) Run(ctx context.Context) error {
 
 	t := time.NewTicker(n.cfg.Interval)
 	defer t.Stop()
+	updated := false
 	for {
-		n.heartbeat(ctx)
+		n.heartbeat(ctx, &wg)
 		select {
 		case <-t.C:
 			continue
 		case <-ctx.Done():
+		case <-n.done:
+			updated = true
 		}
 		break
 	}
+	cancel()
 
 	n.log.Info("node: stopping")
 	sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -206,6 +249,10 @@ func (n *Node) Run(ctx context.Context) error {
 		hs.Close()
 	}
 	wg.Wait()
+	if updated {
+		n.flushEvents()
+		return ErrUpdated
+	}
 	return nil
 }
 
@@ -237,7 +284,7 @@ func (n *Node) placementWorker(ctx context.Context) {
 	}
 }
 
-func (n *Node) heartbeat(ctx context.Context) {
+func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 	hb := contract.Heartbeat{
 		TenderVersion:    n.cfg.TenderVersion,
 		Hardware:         n.cfg.Hardware(),
@@ -285,6 +332,10 @@ func (n *Node) heartbeat(ctx context.Context) {
 		n.log.Info("node: Roundhouse reachable again")
 	}
 	n.kickEvents()
+	if n.cfg.Updater != nil {
+		n.cfg.Updater.Healthy()
+		n.maybeUpdate(ctx, wg, reply)
+	}
 	if reply.PlacementVersion != n.loop.Handled() {
 		select {
 		case <-n.wanted: // replace an older version not yet picked up
@@ -294,12 +345,99 @@ func (n *Node) heartbeat(ctx context.Context) {
 	}
 }
 
-// report queues an event for Roundhouse. It never blocks.
+// maybeUpdate starts an update in the background when the reply wants
+// another Tender version that this node has not rolled back and has not just
+// failed to fetch.
+func (n *Node) maybeUpdate(ctx context.Context, wg *sync.WaitGroup, reply contract.HeartbeatReply) {
+	v, upd := reply.TenderVersionWanted, reply.TenderUpdate
+	if v == "" || v == n.cfg.TenderVersion || upd == nil || n.cfg.Updater.Blocked(v) {
+		return
+	}
+	n.upMu.Lock()
+	defer n.upMu.Unlock()
+	if n.updating || time.Since(n.upFailedAt[v]) < updateRetry {
+		return
+	}
+	n.updating = true
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		err := n.update(ctx, v, *upd)
+		n.upMu.Lock()
+		n.updating = false
+		if err != nil {
+			n.upFailedAt[v] = time.Now()
+		}
+		n.upMu.Unlock()
+		if err != nil && ctx.Err() == nil {
+			n.log.Error("node: update failed; keeping this version", "version", v, "error", err)
+			n.report(contract.Event{Type: contract.EventFailed, At: time.Now().UTC(), Detail: fmt.Sprintf("Tender update to %s: %v", v, err)})
+		}
+	}()
+}
+
+// update downloads and verifies the binary, drains the proxy, installs the
+// binary and ends Run. On failure the node takes requests again.
+func (n *Node) update(ctx context.Context, version string, upd contract.TenderUpdate) error {
+	n.log.Info("node: update wanted", "from", n.cfg.TenderVersion, "to", version)
+	path, err := n.cfg.Updater.Fetch(ctx, version, upd)
+	if err != nil {
+		return err
+	}
+	wasDraining := n.proxy.Draining()
+	n.proxy.Drain()
+	timeout := n.cfg.DrainTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	wctx, cancel := context.WithTimeout(ctx, timeout)
+	if n.proxy.Wait(wctx, "") != nil && ctx.Err() == nil {
+		n.log.Warn("node: drain time limit reached, updating with requests running", "limit", timeout)
+	}
+	cancel()
+	if ctx.Err() == nil {
+		err = n.cfg.Updater.Install(path, version)
+	} else {
+		err = ctx.Err()
+	}
+	if err != nil {
+		if !wasDraining {
+			n.proxy.Resume()
+		}
+		return err
+	}
+	close(n.done)
+	return nil
+}
+
+// flushEvents tries once to send every queued event, before Tender exits for
+// an update.
+func (n *Node) flushEvents() {
+	n.evMu.Lock()
+	batch := slices.Clone(n.events)
+	n.events = nil
+	n.evMu.Unlock()
+	for len(batch) > 0 {
+		k := min(len(batch), 100)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := n.cfg.Client.PostEvents(ctx, batch[:k])
+		cancel()
+		if err != nil {
+			return
+		}
+		batch = batch[k:]
+	}
+}
+
+// report queues an event for Roundhouse. It never blocks. When the queue is
+// full, as in a long Roundhouse outage, it drops download progress first,
+// then the oldest event.
 func (n *Node) report(e contract.Event) {
 	n.evMu.Lock()
 	n.events = append(n.events, e)
 	if len(n.events) > maxQueuedEvents {
-		n.events = n.events[len(n.events)-maxQueuedEvents:]
+		i := slices.IndexFunc(n.events, func(e contract.Event) bool { return e.Type == contract.EventDownloadProgress })
+		n.events = slices.Delete(n.events, max(i, 0), max(i, 0)+1)
 	}
 	n.evMu.Unlock()
 	n.kickEvents()

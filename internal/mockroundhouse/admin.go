@@ -3,6 +3,7 @@ package mockroundhouse
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 //	GET  /admin/nodes/{id}/heartbeats            -> [Heartbeat...]
 //	GET  /admin/nodes/{id}/events                -> [Event...]
 //	POST /admin/nodes/{id}/inference-tokens      {"model": "...", "no_store": false, "ttl_seconds": 60} -> {"token": "..."}
+//	PUT  /admin/nodes/{id}/tender-update?version=V&signature=S   body: the binary -> 204
+//	DELETE /admin/nodes/{id}/tender-update       -> 204
 func (s *Server) adminRoutes(m *http.ServeMux) {
 	m.HandleFunc("POST /admin/join-tokens", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, map[string]string{"token": s.IssueJoinToken()})
@@ -60,6 +63,22 @@ func (s *Server) adminRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /admin/nodes/{id}/events", func(w http.ResponseWriter, r *http.Request) {
 		writeResult(w, append([]contract.Event{}, s.Events(r.PathValue("id"))...), s.known(r.PathValue("id")))
 	})
+	m.HandleFunc("PUT /admin/nodes/{id}/tender-update", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("version") == "" || q.Get("signature") == "" {
+			writeError(w, http.StatusBadRequest, "version and signature are required")
+			return
+		}
+		bin, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 512<<20))
+		if err != nil {
+			writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+			return
+		}
+		writeResult(w, nil, s.SetTenderUpdate(r.PathValue("id"), q.Get("version"), bin, q.Get("signature")))
+	})
+	m.HandleFunc("DELETE /admin/nodes/{id}/tender-update", func(w http.ResponseWriter, r *http.Request) {
+		writeResult(w, nil, s.SetTenderUpdate(r.PathValue("id"), "", nil, ""))
+	})
 	m.HandleFunc("POST /admin/nodes/{id}/inference-tokens", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Model      string `json:"model"`
@@ -97,6 +116,8 @@ func writeResult(w http.ResponseWriter, v any, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case err != nil:
 		writeError(w, http.StatusBadRequest, err.Error())
+	case v == nil:
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeJSON(w, http.StatusOK, v)
 	}

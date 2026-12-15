@@ -15,7 +15,8 @@ import (
 
 // ReadHardware reports this machine for the heartbeat: OS, accelerator,
 // system memory, and free space on the file system that holds modelDir.
-// Memory is system RAM; GPU memory is not read yet.
+// Memory is system RAM, which on Apple silicon is also the GPU's unified
+// memory. NVIDIA GPU memory is read separately by NvidiaMemory.
 func ReadHardware(modelDir string) contract.Hardware {
 	hw := contract.Hardware{OS: goruntime.GOOS, Accelerator: "cpu"}
 	switch {
@@ -23,6 +24,11 @@ func ReadHardware(modelDir string) contract.Hardware {
 		hw.Accelerator = "apple"
 	case fileExists("/proc/driver/nvidia/version"):
 		hw.Accelerator = "nvidia"
+	case goruntime.GOOS == "linux":
+		// WSL has no /proc/driver/nvidia; nvidia-smi still sees the GPU.
+		if total, _ := NvidiaMemory(); total > 0 {
+			hw.Accelerator = "nvidia"
+		}
 	}
 	if goruntime.GOOS == "linux" {
 		hw.WSL = service.IsWSL()
@@ -35,6 +41,30 @@ func ReadHardware(modelDir string) contract.Hardware {
 		hw.DiskFreeMB = int64(st.Bavail) * int64(st.Bsize) >> 20
 	}
 	return hw
+}
+
+// NvidiaMemory sums total and free memory over the GPUs nvidia-smi lists, in
+// MB. It returns zeros when nvidia-smi is missing or fails. GPUs that share
+// system memory, such as the DGX Spark's, report no memory of their own
+// ("[N/A]") and count as zero, since their memory is already system RAM.
+func NvidiaMemory() (total, free int64) {
+	out, err := exec.Command("nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits").Output()
+	if err != nil {
+		return 0, 0
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		t, f, ok := strings.Cut(line, ",")
+		if !ok {
+			continue
+		}
+		tm, err1 := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+		fm, err2 := strconv.ParseInt(strings.TrimSpace(f), 10, 64)
+		if err1 == nil && err2 == nil {
+			total += tm
+			free += fm
+		}
+	}
+	return total, free
 }
 
 // linuxMemory reads MemTotal and MemAvailable from /proc/meminfo.

@@ -155,6 +155,19 @@ func (launchd) Start(name string) error {
 	return err
 }
 
+// Restart kills the running job and starts it again. Runtimes keep running
+// through AbandonProcessGroup and their own process groups.
+func (m launchd) Restart(name string) error {
+	if err := needRoot(); err != nil {
+		return err
+	}
+	if !loaded(name) {
+		return m.Start(name)
+	}
+	_, err := launchctl("kickstart", "-k", target(name))
+	return err
+}
+
 // Stop unloads the job: with KeepAlive set, launchd would restart a process
 // that was only signalled. The plist stays, so the job loads again at boot.
 func (launchd) Stop(name string) error {

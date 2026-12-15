@@ -8,8 +8,10 @@
 package mockroundhouse
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -48,6 +51,8 @@ type Server struct {
 	tokens map[string]bool // unused join tokens
 	nodes  map[string]*node
 	order  []string
+	// releases are Tender binaries served from /cache/tender/{version}.
+	releases map[string][]byte
 }
 
 type node struct {
@@ -57,6 +62,11 @@ type node struct {
 	heartbeats    []contract.Heartbeat
 	events        []contract.Event
 	placement     contract.Placement
+	update        *wantedUpdate
+}
+
+type wantedUpdate struct {
+	version, sha256, signature string
 }
 
 // New creates a mock with a fresh Roundhouse signing key.
@@ -71,6 +81,7 @@ func New(opts Options) (*Server, error) {
 		key:      key,
 		tokens:   map[string]bool{},
 		nodes:    map[string]*node{},
+		releases: map[string][]byte{},
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -81,6 +92,7 @@ func New(opts Options) (*Server, error) {
 	m.HandleFunc("POST /api/nodes/{id}/heartbeat", s.signed(s.heartbeat))
 	m.HandleFunc("GET /api/nodes/{id}/placement", s.signed(s.getPlacement))
 	m.HandleFunc("POST /api/nodes/{id}/events", s.signed(s.postEvents))
+	m.HandleFunc("GET /cache/tender/{version}", s.getRelease)
 	s.adminRoutes(m)
 	s.mux = m
 	return s, nil
@@ -124,6 +136,40 @@ func (s *Server) SetPlacement(nodeID string, models []contract.PlacedModel) (con
 	}
 	n.placement = contract.Placement{Version: n.placement.Version + 1, Models: append([]contract.PlacedModel{}, models...)}
 	return n.placement, nil
+}
+
+// SetTenderUpdate asks a node to run another Tender version: later heartbeat
+// replies carry tender_version_wanted and a tender_update link to binary,
+// which the mock serves from its cache. signature is the base64 release-key
+// signature, made offline as Roundhouse cannot sign releases. An empty
+// version clears the request.
+func (s *Server) SetTenderUpdate(nodeID, version string, binary []byte, signature string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[nodeID]
+	if !ok {
+		return ErrUnknownNode
+	}
+	if version == "" {
+		n.update = nil
+		return nil
+	}
+	sum := sha256.Sum256(binary)
+	s.releases[version] = binary
+	n.update = &wantedUpdate{version: version, sha256: hex.EncodeToString(sum[:]), signature: signature}
+	return nil
+}
+
+func (s *Server) getRelease(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	b, ok := s.releases[r.PathValue("version")]
+	s.mu.Unlock()
+	if !ok {
+		writeError(w, http.StatusNotFound, "no such release")
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeContent(w, r, "tender", time.Time{}, bytes.NewReader(b))
 }
 
 // Placement returns a node's current desired placement.
@@ -284,6 +330,18 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request, id string, bo
 	n := s.nodes[id]
 	n.heartbeats = append(n.heartbeats, hb)
 	reply := contract.HeartbeatReply{PlacementVersion: n.placement.Version}
+	if u := n.update; u != nil {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		reply.TenderVersionWanted = u.version
+		reply.TenderUpdate = &contract.TenderUpdate{
+			Source:    scheme + "://" + r.Host + "/cache/tender/" + url.PathEscape(u.version),
+			SHA256:    u.sha256,
+			Signature: u.signature,
+		}
+	}
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, reply)
 }
