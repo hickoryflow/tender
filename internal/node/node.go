@@ -39,6 +39,9 @@ type Config struct {
 	Client        *control.Client // with NodeID set
 	RoundhouseKey ed25519.PublicKey
 	Adapters      []runtime.Adapter
+	// Rewrite is passed to proxy.Config.Rewrite, such as
+	// mlx.Adapter.RewriteRequest.
+	Rewrite       func(model string, body map[string]json.RawMessage)
 	State         *state.State
 	StateFile     string
 	TenderVersion string
@@ -123,6 +126,7 @@ func New(cfg Config) *Node {
 		NodeID:        cfg.Client.NodeID,
 		RoundhouseKey: cfg.RoundhouseKey,
 		Lookup:        n.loop.Endpoint,
+		Rewrite:       cfg.Rewrite,
 		Logger:        cfg.Logger,
 	})
 	return n
