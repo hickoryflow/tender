@@ -1,0 +1,81 @@
+{
+  "marker": "ZEBRA-7731",
+  "log_dir": "/tmp/spk-logs",
+  "servers": {
+    "a": {
+      "port": 41011,
+      "cmd": [
+        "/home/user/tender-rt/vllm-cpu/venv/bin/vllm",
+        "serve",
+        "/home/user/tender-models/Qwen2.5-0.5B-Instruct",
+        "--served-model-name",
+        "qwen25-a",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "41011",
+        "--max-model-len",
+        "2048",
+        "--disable-log-requests",
+        "--disable-uvicorn-access-log"
+      ],
+      "env": {
+        "HF_HUB_OFFLINE": "1",
+        "HF_HOME": "/home/user/tender-rt/vllm-cpu/hf-empty",
+        "VLLM_CACHE_ROOT": "/home/user/tender-rt/vllm-cpu/cache",
+        "VLLM_NO_USAGE_STATS": "1",
+        "DO_NOT_TRACK": "1",
+        "VLLM_CPU_KVCACHE_SPACE": "1",
+        "VLLM_CPU_OMP_THREADS_BIND": "0-3"
+      },
+      "health": "/health",
+      "model": "qwen25-a"
+    },
+    "b": {
+      "port": 41012,
+      "cmd": [
+        "/home/user/tender-rt/vllm-cpu/venv/bin/vllm",
+        "serve",
+        "/home/user/tender-models/Qwen2.5-0.5B-Instruct",
+        "--served-model-name",
+        "qwen25-b",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "41012",
+        "--max-model-len",
+        "2048",
+        "--disable-log-requests",
+        "--disable-uvicorn-access-log"
+      ],
+      "env": {
+        "HF_HUB_OFFLINE": "1",
+        "HF_HOME": "/home/user/tender-rt/vllm-cpu/hf-empty",
+        "VLLM_CACHE_ROOT": "/home/user/tender-rt/vllm-cpu/cache",
+        "VLLM_NO_USAGE_STATS": "1",
+        "DO_NOT_TRACK": "1",
+        "VLLM_CPU_KVCACHE_SPACE": "1",
+        "VLLM_CPU_OMP_THREADS_BIND": "0-3"
+      },
+      "health": "/health",
+      "model": "qwen25-b"
+    }
+  },
+  "steps": [
+    "load a",
+    "load a",
+    "test a",
+    "wrongmodel a",
+    "unload a",
+    "unload a",
+    "load b",
+    "test b",
+    "unload b",
+    "load a",
+    "test a",
+    "kill a",
+    "load a",
+    "test a",
+    "unload a"
+  ]
+}
