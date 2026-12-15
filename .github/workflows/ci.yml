@@ -1,0 +1,14 @@
+# Portable on purpose: Gitea Actions runs this file unchanged. Only checkout
+# is used; everything else is ci.sh inside the Go image.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: golang:1.27.5
+    steps:
+      - uses: actions/checkout@v4
+      - run: git config --global --add safe.directory "$PWD" && sh ci.sh ${{ github.event_name == 'push' && 'main' || '' }}
