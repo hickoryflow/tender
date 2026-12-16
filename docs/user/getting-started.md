@@ -1,33 +1,98 @@
 # Getting started
 
-Tender lets a computer help run Roundhouse's AI models. Once a computer is set up, Roundhouse decides which models it runs, and Tender takes care of downloading and starting them. You don't need to do anything day to day.
+Tender lets a computer run Roundhouse's AI models. You set it up once, and after that Roundhouse decides which models the computer runs.
 
-## What you need
+## Before you start
 
-- A computer running Linux, a Windows PC with WSL (Linux inside Windows), or a Mac with an Apple chip (M1 or newer).
-- If the computer has an NVIDIA graphics card, its driver must already be installed.
-- The computer must be on the same network as Roundhouse, or connected to it through Tailscale.
+- Roundhouse is running, and this computer can reach its address.
+- In the Roundhouse console, open **Nodes**, press **Add a machine** and copy the line it shows. It looks like `sudo tender join https://... <code>` and works once, for one hour.
+- If the computer has an NVIDIA graphics card, its driver is installed.
 
-## Set it up
+Then follow the section for your computer. Type each line into a terminal and press Enter.
 
-1. **Get a join code.** Ask your Roundhouse admin for a join code for this computer. Each code works once.
-2. **Install Tender** on the computer.
-3. **Join Roundhouse.** Open a terminal and type the line below, using your Roundhouse address and your join code. You'll be asked for your computer password.
+## Mac (M1 or newer)
 
-   ```sh
-   sudo tender join https://your-roundhouse-address your-join-code
-   ```
-
-4. **Check it worked:**
+1. Open **Terminal**. If you don't have Homebrew, install it from [brew.sh](https://brew.sh).
+2. Install the tools and sign in to GitHub (Tender's code is private):
 
    ```sh
-   tender status
+   brew install go gh git
+   gh auth login
    ```
 
-   It should say the computer is connected. Within a few minutes your admin will see it in Roundhouse.
+3. Get Tender and install it. It asks for your Mac password.
 
-From now on Tender starts by itself whenever the computer turns on.
+   ```sh
+   gh repo clone hickoryflow/tender && cd tender
+   sh scripts/install.sh
+   ```
 
-## On a Windows PC (WSL)
+4. Paste the line you copied from Roundhouse.
+5. Check it: `tender status` should say the computer is connected.
 
-Windows normally shuts Linux down when nobody is using it, which would take the computer offline. Ask whoever set up WSL to turn that off and have it start with Windows. The technical steps are in [the service notes](../architecture/spikes/service.md).
+## Linux (Ubuntu or Debian)
+
+1. Install the tools and sign in to GitHub:
+
+   ```sh
+   sudo apt update && sudo apt install -y golang-go gh git
+   gh auth login
+   ```
+
+2. Get Tender and install it:
+
+   ```sh
+   gh repo clone hickoryflow/tender && cd tender
+   sh scripts/install.sh
+   ```
+
+3. Paste the line you copied from Roundhouse.
+4. Check it: `tender status` should say the computer is connected.
+
+## Windows (through WSL)
+
+Tender runs inside WSL, which is Linux inside Windows. Do this once in Windows first.
+
+1. Open **PowerShell as administrator** and install Ubuntu. Restart if it asks, then open **Ubuntu** from the Start menu and pick a username and password.
+
+   ```powershell
+   wsl --install -d Ubuntu
+   ```
+
+2. Keep Linux running and reachable from your network. In PowerShell, run `notepad $HOME\.wslconfig`, paste this, and save:
+
+   ```ini
+   [general]
+   instanceIdleTimeout=-1
+
+   [wsl2]
+   vmIdleTimeout=-1
+   networkingMode=mirrored
+   ```
+
+   `networkingMode=mirrored` needs Windows 11. On Windows 10, leave that line out and connect the PC to Roundhouse with Tailscale inside Ubuntu instead.
+
+3. Turn on Linux's service manager. In Ubuntu, run:
+
+   ```sh
+   printf '[boot]\nsystemd=true\n' | sudo tee /etc/wsl.conf
+   ```
+
+   Then in PowerShell run `wsl --shutdown`, and open Ubuntu again.
+
+4. Start Linux whenever you sign in to Windows. In PowerShell:
+
+   ```powershell
+   schtasks /create /tn "Start WSL for Tender" /sc onlogon /tr "wsl.exe -d Ubuntu --exec /bin/true"
+   ```
+
+5. Now follow the **Linux** steps above, inside Ubuntu.
+
+For an NVIDIA card, install the driver in Windows only, not inside Ubuntu.
+
+## Afterwards
+
+- Tender starts by itself when the computer turns on.
+- To give the computer a model, use the Roundhouse console: open **Nodes**, click the computer and choose a model.
+- Everyday commands are in [Everyday use](everyday-use.md).
+- To get a newer Tender, go to the `tender` folder, run `git pull` and `sh scripts/install.sh`, then restart the computer.
