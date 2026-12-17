@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.4.0"
+const ContractVersion = "1.5.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -138,7 +138,16 @@ type Event struct {
 	BytesTotal       int64       `json:"bytes_total,omitempty"`
 	TokensPerSecond  float64     `json:"tokens_per_second,omitempty"`
 	Detail           string      `json:"detail,omitempty"`
+	TenderVersion    string      `json:"tender_version,omitempty"`
+	UpdateResult     string      `json:"update_result,omitempty"`
 }
+
+// UpdateResult values on a failed Tender update event.
+const (
+	UpdateRolledBack = "rolled_back"
+	UpdateRejected   = "rejected"
+	UpdateRetrying   = "retrying"
+)
 
 type EventBatch struct {
 	Events []Event `json:"events"`

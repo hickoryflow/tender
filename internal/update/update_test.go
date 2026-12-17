@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -67,8 +68,11 @@ func TestUpdateSignatureAndRollback(t *testing.T) {
 	// made, is refused and leaves nothing behind.
 	old := newUpdater("1.0")
 	upd.Signature = forged
-	if _, err := old.Fetch(ctx, "2.0", upd); err == nil {
-		t.Fatal("Fetch accepted a binary signed with another key")
+	if _, err := old.Fetch(ctx, "2.0", upd); !errors.Is(err, ErrRejected) {
+		t.Fatalf("Fetch of a binary signed with another key = %v, want ErrRejected", err)
+	}
+	if !old.Blocked("2.0") || old.Blocked("2.1") {
+		t.Fatal("want 2.0 blocked after its rejection and 2.1 allowed")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "updates", "tender-2.0")); !os.IsNotExist(err) {
 		t.Fatal("refused binary left on disk")
@@ -100,7 +104,8 @@ func TestUpdateSignatureAndRollback(t *testing.T) {
 		t.Fatalf("after rollback: binary %q, restarts %d", b, restarts)
 	}
 	back := newUpdater("1.0")
-	if ev := back.Resume(); len(ev) != 1 || ev[0].Type != contract.EventFailed || !strings.Contains(ev[0].Detail, "rolled back") {
+	if ev := back.Resume(); len(ev) != 1 || ev[0].Type != contract.EventFailed || !strings.Contains(ev[0].Detail, "rolled back") ||
+		ev[0].TenderVersion != "2.0" || ev[0].UpdateResult != contract.UpdateRolledBack {
 		t.Fatalf("first Resume after rollback = %+v, want one failed event", ev)
 	}
 	if ev := back.Resume(); len(ev) != 0 {

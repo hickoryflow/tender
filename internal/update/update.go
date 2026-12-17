@@ -57,7 +57,12 @@ const WatchdogCommand = "update-watchdog"
 const (
 	Pending    = "pending"     // the new binary is on probation
 	RolledBack = "rolled_back" // the previous binary was put back
+	Rejected   = "rejected"    // the download failed verification; never installed
 )
+
+// ErrRejected wraps a Fetch failure that retrying cannot fix: a checksum or
+// signature mismatch, or a build with no release key.
+var ErrRejected = errors.New("update rejected")
 
 // Marker is the update.json file in the state directory.
 type Marker struct {
@@ -144,24 +149,35 @@ func (u *Updater) Resume() []contract.Event {
 	}
 	u.log().Warn("update: rolled back", "from", m.To, "to", u.Version, "reason", m.Reason)
 	return []contract.Event{{
-		Type:   contract.EventFailed,
-		At:     time.Now().UTC(),
-		Detail: fmt.Sprintf("Tender update to %s was rolled back to %s: %s", m.To, u.Version, m.Reason),
+		Type:          contract.EventFailed,
+		At:            time.Now().UTC(),
+		Detail:        fmt.Sprintf("Tender update to %s was rolled back to %s: %s", m.To, u.Version, m.Reason),
+		TenderVersion: m.To,
+		UpdateResult:  contract.UpdateRolledBack,
 	}}
 }
 
-// Blocked reports whether version was rolled back on this node, so it is not
-// tried again until Roundhouse wants another version.
+// Blocked reports whether version was rolled back or rejected on this node,
+// so it is not tried again until Roundhouse wants another version.
 func (u *Updater) Blocked(version string) bool {
 	m, err := ReadMarker(u.Dir)
-	return err == nil && m.State == RolledBack && m.To == version
+	return err == nil && (m.State == RolledBack || m.State == Rejected) && m.To == version
+}
+
+// reject records that version failed verification, so Blocked refuses it
+// across restarts, and returns err wrapped in ErrRejected.
+func (u *Updater) reject(version string, err error) error {
+	if werr := writeMarker(u.Dir, Marker{State: Rejected, From: u.Version, To: version, Reason: err.Error()}); werr != nil {
+		u.log().Error("update: saving the update marker", "error", werr)
+	}
+	return fmt.Errorf("%w: %w", ErrRejected, err)
 }
 
 // Fetch downloads the binary for version and verifies its checksum and
 // release signature. It returns the path of the verified file.
 func (u *Updater) Fetch(ctx context.Context, version string, upd contract.TenderUpdate) (string, error) {
 	if len(u.Key) != ed25519.PublicKeySize {
-		return "", errors.New("update: this build has no release key, so it cannot verify updates")
+		return "", u.reject(version, errors.New("update: this build has no release key, so it cannot verify updates"))
 	}
 	name := "tender-" + version
 	if version == "" || !filepath.IsLocal(name) || strings.ContainsAny(version, `/\`) {
@@ -169,6 +185,9 @@ func (u *Updater) Fetch(ctx context.Context, version string, upd contract.Tender
 	}
 	path := filepath.Join(u.Dir, "updates", name)
 	if err := download.Fetch(ctx, u.HTTP, upd.Source, path, upd.SHA256, nil); err != nil {
+		if errors.Is(err, download.ErrChecksum) {
+			return "", u.reject(version, err)
+		}
 		return "", err
 	}
 	data, err := os.ReadFile(path)
@@ -177,7 +196,7 @@ func (u *Updater) Fetch(ctx context.Context, version string, upd contract.Tender
 	}
 	if err := Verify(u.Key, data, upd.Signature); err != nil {
 		os.Remove(path)
-		return "", err
+		return "", u.reject(version, err)
 	}
 	return path, nil
 }

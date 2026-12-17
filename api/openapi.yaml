@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.4.0
+  version: 1.5.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -303,6 +303,12 @@ components:
         bytes_total: {type: integer, minimum: 0}
         tokens_per_second: {type: number, minimum: 0}
         detail: {type: string, description: "Human-readable reason, shown in the admin console"}
+        tender_version: {type: string, description: "On a failed Tender update: the version the update was to"}
+        update_result:
+          type: string
+          enum: [rolled_back, rejected, retrying]
+          description: |
+            On a failed Tender update. rolled_back: the new binary was installed and rolled back; final, and the node refuses that version. rejected: its checksum or signature did not match, or this build has no release key; final, and the node refuses that version. retrying: a transient failure such as the download; the node tries again in 10 minutes while the update is still wanted.
     RuntimeName:
       type: string
       enum: [llamacpp, vllm, mlx]

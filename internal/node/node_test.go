@@ -297,14 +297,15 @@ func TestCrashOutageAndUpdate(t *testing.T) {
 	mock.SetTenderUpdate(nodeID, "0.0.1-test", newBin, base64.StdEncoding.EncodeToString(ed25519.Sign(forger, newBin)))
 	waitFor(t, "the forged update reported", func() bool {
 		return slices.ContainsFunc(mock.Events(nodeID), func(e contract.Event) bool {
-			return e.Type == contract.EventFailed && strings.Contains(e.Detail, "signature")
+			return e.Type == contract.EventFailed && strings.Contains(e.Detail, "signature") &&
+				e.TenderVersion == "0.0.1-test" && e.UpdateResult == contract.UpdateRejected
 		})
 	})
 	if b, _ := os.ReadFile(bin); string(b) != "old" || !serving() {
 		t.Fatal("a forged update changed the binary or stopped serving")
 	}
-	// The node waits updateRetry before trying 0.0.1-test again, so the
-	// signed release goes out as another version.
+	// The node refuses 0.0.1-test from now on, so the signed release goes
+	// out as another version.
 	mock.SetTenderUpdate(nodeID, "0.0.2-test", newBin, base64.StdEncoding.EncodeToString(ed25519.Sign(releaseKey, newBin)))
 	waitFor(t, "the update installed", func() bool { b, _ := os.ReadFile(bin); return string(b) == "new tender" })
 	waitFor(t, "Run to end so the service manager starts the new binary", func() bool {

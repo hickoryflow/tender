@@ -371,7 +371,12 @@ func (n *Node) maybeUpdate(ctx context.Context, wg *sync.WaitGroup, reply contra
 		n.upMu.Unlock()
 		if err != nil && ctx.Err() == nil {
 			n.log.Error("node: update failed; keeping this version", "version", v, "error", err)
-			n.report(contract.Event{Type: contract.EventFailed, At: time.Now().UTC(), Detail: fmt.Sprintf("Tender update to %s: %v", v, err)})
+			result := contract.UpdateRetrying
+			if errors.Is(err, update.ErrRejected) {
+				result = contract.UpdateRejected
+			}
+			n.report(contract.Event{Type: contract.EventFailed, At: time.Now().UTC(), Detail: fmt.Sprintf("Tender update to %s: %v", v, err),
+				TenderVersion: v, UpdateResult: result})
 		}
 	}()
 }
