@@ -18,7 +18,7 @@ import (
 // space on the file system that holds modelDir. Memory is system RAM, which on
 // Apple silicon and the DGX Spark is also the GPU's unified memory.
 func ReadHardware(modelDir string) contract.Hardware {
-	hw := contract.Hardware{OS: goruntime.GOOS, Accelerator: "cpu"}
+	hw := contract.Hardware{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Accelerator: "cpu"}
 	switch {
 	case goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64":
 		hw.Accelerator = "apple"
@@ -38,6 +38,7 @@ func ReadHardware(modelDir string) contract.Hardware {
 	}
 	if hw.Accelerator == "nvidia" {
 		hw.GPUMemoryTotalMB, hw.GPUMemoryFreeMB = NvidiaMemory()
+		hw.GPUUtilizationPercent = nvidiaUtilization()
 	}
 	var st syscall.Statfs_t
 	if syscall.Statfs(modelDir, &st) == nil {
@@ -68,6 +69,26 @@ func NvidiaMemory() (total, free int64) {
 		}
 	}
 	return total, free
+}
+
+// nvidiaUtilization averages utilization.gpu over the GPUs nvidia-smi lists,
+// or returns nil when nvidia-smi is missing or reports none.
+func nvidiaUtilization() *int {
+	out, err := exec.Command("nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits").Output()
+	if err != nil {
+		return nil
+	}
+	sum, n := 0, 0
+	for _, line := range strings.Split(string(out), "\n") {
+		if v, err := strconv.Atoi(strings.TrimSpace(line)); err == nil && v >= 0 && v <= 100 {
+			sum, n = sum+v, n+1
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	avg := sum / n
+	return &avg
 }
 
 // linuxMemory reads MemTotal and MemAvailable from /proc/meminfo.

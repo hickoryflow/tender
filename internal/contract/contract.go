@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.3.0"
+const ContractVersion = "1.4.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -54,8 +54,11 @@ type Hardware struct {
 	MemoryFreeMB  int64  `json:"memory_free_mb"`
 	DiskFreeMB    int64  `json:"disk_free_mb,omitempty"`
 	// GPU memory is set only for dedicated NVIDIA GPU memory.
-	GPUMemoryTotalMB int64 `json:"gpu_memory_total_mb,omitempty"`
-	GPUMemoryFreeMB  int64 `json:"gpu_memory_free_mb,omitempty"`
+	GPUMemoryTotalMB int64  `json:"gpu_memory_total_mb,omitempty"`
+	GPUMemoryFreeMB  int64  `json:"gpu_memory_free_mb,omitempty"`
+	Arch             string `json:"arch,omitempty"`
+	// GPUUtilizationPercent is a pointer so that an idle GPU still reports 0.
+	GPUUtilizationPercent *int `json:"gpu_utilization_percent,omitempty"`
 }
 
 type RuntimeStatus struct {
