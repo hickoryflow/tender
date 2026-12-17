@@ -113,8 +113,12 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 //     --log-prompts-dir are never passed, so nothing is written to disk;
 //   - --offline stops llama-server from reaching the network;
 //   - --embeddings serves /v1/embeddings for embedding models. Chat still
-//     works with it on, so it is passed for every model.
-func serverArgs(modelPath, model string, port, ctxSize int) []string {
+//     works with it on, so it is passed for every model;
+//   - an embedding model must take each input in one physical batch, so it
+//     gets 2048-token batches. Chat models keep the 512 default, because a
+//     2048 batch quadruples the compute buffer (315 to 1261 MiB measured on a
+//     0.5B model), which a placement's memory_mb does not allow for.
+func serverArgs(modelPath, model string, port, ctxSize int, embedding bool) []string {
 	args := []string{
 		"--model", modelPath,
 		"--alias", model,
@@ -130,6 +134,9 @@ func serverArgs(modelPath, model string, port, ctxSize int) []string {
 	}
 	if ctxSize > 0 {
 		args = append(args, "--ctx-size", strconv.Itoa(ctxSize))
+	}
+	if embedding {
+		args = append(args, "--batch-size", "2048", "--ubatch-size", "2048")
 	}
 	return args
 }
@@ -195,7 +202,7 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	a.mu.Unlock()
 	if s != nil {
 		st := s.proc.State()
-		if (st == supervise.Running || st == supervise.Restarting) && slices.Equal(s.args, serverArgs(path, m.Model, s.port, m.Context)) {
+		if (st == supervise.Running || st == supervise.Restarting) && slices.Equal(s.args, serverArgs(path, m.Model, s.port, m.Context, isEmbeddingModel(path))) {
 			return waitListening(ctx, s)
 		}
 		if err := a.Unload(ctx, m.Model); err != nil {
@@ -218,7 +225,7 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 			return err
 		}
 	}
-	args := serverArgs(path, m.Model, port, m.Context)
+	args := serverArgs(path, m.Model, port, m.Context, isEmbeddingModel(path))
 	spec, err := a.spec(m.Model, m.RuntimeVersion, args)
 	if err != nil {
 		return err

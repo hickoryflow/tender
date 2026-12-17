@@ -59,7 +59,7 @@ func TestServerFlagsKeepPromptsOffDiskAndOutOfLogs(t *testing.T) {
 	t.Setenv("LLAMA_ARG_SLOT_SAVE_PATH", "/tmp/slots")
 	t.Setenv("LLAMA_ARG_LOG_VERBOSITY", "5")
 	t.Setenv("HF_TOKEN", "x")
-	checkServerFlags(t, serverArgs("/models/m.gguf", "m", 41001, 4096), serverEnv())
+	checkServerFlags(t, serverArgs("/models/m.gguf", "m", 41001, 4096, false), serverEnv())
 }
 
 const (

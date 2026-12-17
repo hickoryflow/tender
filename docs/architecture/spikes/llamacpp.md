@@ -73,6 +73,7 @@ In memory:
 - `--cache-ram 0` disables the RAM prompt cache that keeps idle slots' prompts. It defaults to 8192 MiB.
 - `--no-slots` turns off `GET /slots`, which shows running requests.
 - `--embeddings` serves `/v1/embeddings`. On b12977 chat still works with it on, so Tender passes it for every model. A chat model answers embeddings with a 400 (pooling type none); an embedding model such as bge-small-en-v1.5 returns vectors.
+- An embedding input must fit in one physical batch (`--ubatch-size`, 512 by default), or llama-server refuses it. Tender starts embedding models, recognised by a `<arch>.pooling_type` key in the GGUF metadata, with `--batch-size 2048 --ubatch-size 2048`, so nomic-embed-text-v1.5 takes inputs up to 2048 tokens (1957 accepted, 2052 refused). Slots share one KV cache (`kv_unified`), so each slot gets the whole context. Chat models keep 512, because 2048 quadruples the compute buffer.
 - A slot still reuses its KV cache for the next request on the same slot (`cache_n: 15` on a repeated prompt). A `cache_prompt: false` request skips that reuse (`cache_n: 0`), which is what the proxy sends for `no_store`.
 
 ## What the adapter does with this
