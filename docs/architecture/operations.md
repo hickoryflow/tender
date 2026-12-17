@@ -57,7 +57,7 @@ Without `RELEASE_KEY` the script signs with the dev key and warns; those binarie
 
 ## Installing from Roundhouse
 
-Nodes install Tender from Roundhouse, so they need no GitHub account, Go or source checkout. Roundhouse serves the release it wants new nodes to get, with no authentication (the join code is the secret):
+Nodes install Tender from Roundhouse, so they need no GitHub account, Go or source checkout. Roundhouse serves the release loaded with `php artisan tender:release <version> <dist-dir>`, with no authentication (the join code is the secret). Until one is loaded, the console shows a plain `sudo tender join` line instead. Files come through the model cache, so on S3 they arrive as a redirect, which `curl -fsSL` follows:
 
 | Path | Content |
 | --- | --- |

@@ -20,4 +20,10 @@ It prints the public key. Write it down; it is not secret. Make one backup copy 
 RELEASE_KEY=/path/on/usb/tender-release.key sh scripts/release.sh 1.0.0
 ```
 
-Then give Roundhouse the files in `dist/`: it serves the binaries and `install.sh` for new nodes and offers the update to existing ones.
+Then load the files in `dist/` into Roundhouse, on the Roundhouse server:
+
+```sh
+php artisan tender:release 1.0.0 /path/to/dist
+```
+
+From then on, new machines install this version with the line shown under **Add a machine**. Roundhouse does not offer it to existing machines as an update yet.
