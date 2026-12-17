@@ -46,7 +46,7 @@ Set `TENDER_CONFIG` to use a config file somewhere else.
 
 ## Releases
 
-`scripts/release.sh <version>` cross-builds `tender` for linux/amd64, linux/arm64 and darwin/arm64 into `dist/`, with the version and the release public key built in. It writes a `.sha256` and a `.sig` (base64 Ed25519 signature over the binary) next to each one. It needs only a shell and Go, so it runs the same on a laptop, GitHub or Gitea.
+`scripts/release.sh <version>` cross-builds `tender` for linux/amd64, linux/arm64 and darwin/arm64 into `dist/`, with the version and the release public key built in. It writes a `.sha256` and a `.sig` (base64 Ed25519 signature over the binary) next to each one. It also copies `scripts/node-install.sh` to `dist/install.sh`. It needs only a shell and Go, so it runs the same on a laptop, GitHub or Forgejo. Making the release key is in [release-key.md](release-key.md).
 
 ```sh
 go run ./cmd/tender-release keygen /secure/release.key   # once; prints the public key
@@ -54,3 +54,16 @@ RELEASE_KEY=/secure/release.key sh scripts/release.sh 1.2.0
 ```
 
 Without `RELEASE_KEY` the script signs with the dev key and warns; those binaries must not reach a real node. Roundhouse serves the binary from its cache and passes the `.sha256` and `.sig` contents in `tender_update`. The mock does the same through `PUT /admin/nodes/{id}/tender-update?version=V&signature=S` with the binary as the body.
+
+## Installing from Roundhouse
+
+Nodes install Tender from Roundhouse, so they need no GitHub account, Go or source checkout. Roundhouse serves the release it wants new nodes to get, with no authentication (the join code is the secret):
+
+| Path | Content |
+| --- | --- |
+| `/tender/install.sh` | `dist/install.sh` |
+| `/tender/tender-<os>-<arch>` | `dist/tender-<version>-<os>-<arch>`, for `linux-amd64`, `linux-arm64` and `darwin-arm64` |
+| `/tender/tender-<os>-<arch>.sha256` | its `.sha256` |
+
+The console's "Add a machine" line is `curl -fsSL <rh>/tender/install.sh | sudo sh -s -- <rh> <join-code>`. The script picks the binary for the machine, checks its checksum, installs it as `/usr/local/bin/tender` and runs `tender join`; extra arguments such as `--proxy-url` go to `join`. The checksum only catches a damaged download; trust in the first install comes from HTTPS to your own Roundhouse. Updates after that are checked against the release key built into the binary. `mock-roundhouse -tender-dir dist-layout/` serves the same paths for testing.
+

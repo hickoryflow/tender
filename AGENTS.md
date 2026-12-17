@@ -29,7 +29,7 @@ Tender is the Go node client for Roundhouse. Start at `docs/README.md`; `docs/pl
 - Never log prompt or response content. Log lifecycle events only.
 - Runtimes listen on 127.0.0.1 only; the proxy is the one network port.
 - Keep tests to a minimum: only critical code paths and critical math, such as auth, signing, no-store, downloads, supervision and the placement loop. No tests for wiring, parsing or plumbing. Tests that need the network or root go behind `-short` or an env var.
-- Run `sh ci.sh main` in your orb before you push. CI runs the same script and must stay portable to Gitea: plain shell, no GitHub-only actions or features. If CI fails after you push, fix your own code.
+- Run `sh ci.sh main` in your orb before you push. CI runs the same script and must stay portable to Forgejo: plain shell, no GitHub-only actions or features. If CI fails after you push, fix your own code.
 - Work autonomously. Bring only real, big decisions to the Tender coordinator.
 - Update the docs in the same change as the code: user docs in plain, non-technical words, architecture docs short and factual. Plain Markdown only, no docs site.
 - Archive a thread once its work is on main and nothing is left for it to do.

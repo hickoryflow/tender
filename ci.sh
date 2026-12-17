@@ -1,5 +1,5 @@
 #!/bin/sh
-# CI for Tender. Kept to plain shell so it runs the same on GitHub, Gitea or a laptop.
+# CI for Tender. Kept to plain shell so it runs the same on GitHub, Forgejo or a laptop.
 # Every run: formatting and vet. With "main": also a short test run.
 set -eu
 

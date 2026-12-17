@@ -1,4 +1,4 @@
-# Portable on purpose: Gitea Actions runs this file unchanged. Only checkout
+# Portable on purpose: Forgejo Actions runs this file unchanged (it reads .github/workflows when there is no .forgejo/workflows). Only checkout
 # is used; everything else is ci.sh inside the Go image.
 name: ci
 on:

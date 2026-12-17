@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds and signs Tender release binaries. Plain shell and Go only, so it runs
-# the same on a laptop, GitHub or Gitea.
+# the same on a laptop, GitHub or Forgejo.
 #
 #   RELEASE_KEY=/path/to/release.key sh scripts/release.sh 1.2.0
 #
@@ -40,3 +40,5 @@ for target in linux/amd64 linux/arm64 darwin/arm64; do
   echo "$out"
 done
 rm -f "$tool"
+cp scripts/node-install.sh dist/install.sh
+echo dist/install.sh
