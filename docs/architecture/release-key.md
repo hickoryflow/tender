@@ -26,4 +26,4 @@ Then load the files in `dist/` into Roundhouse, on the Roundhouse server:
 php artisan tender:release 1.0.0 /path/to/dist
 ```
 
-From then on, new machines install this version with the line shown under **Add a machine**. Roundhouse does not offer it to existing machines as an update yet.
+From then on, new machines install this version with the line shown under **Add a machine**. Existing machines get it with **Update Tender** on their page, if they run a build with the same key. A machine on a dev-key build needs the install line run once more; it keeps its identity and models.
