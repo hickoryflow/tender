@@ -24,9 +24,9 @@ tool="dist/.tender-release"
 go build -o "$tool" ./cmd/tender-release
 pub="$("$tool" pubkey "$key")"
 
-for target in linux/amd64 linux/arm64 darwin/arm64; do
-  os="${target%/*}"
-  arch="${target#*/}"
+build() {
+  os="${1%/*}"
+  arch="${1#*/}"
   out="dist/tender-$version-$os-$arch"
   CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
     -ldflags "-s -w -X main.version=$version -X main.releaseKey=$pub" \
@@ -38,7 +38,20 @@ for target in linux/amd64 linux/arm64 darwin/arm64; do
     shasum -a 256 "$out" | cut -d' ' -f1 > "$out.sha256"
   fi
   echo "$out"
+}
+
+# The targets build at the same time, since each link runs on one core. Any
+# failed target fails the script.
+pids=""
+for target in linux/amd64 linux/arm64 darwin/arm64; do
+  (set -e; build "$target") &
+  pids="$pids $!"
+done
+failed=0
+for pid in $pids; do
+  wait "$pid" || failed=1
 done
 rm -f "$tool"
+[ "$failed" = 0 ] || { echo "release build failed" >&2; exit 1; }
 cp scripts/node-install.sh dist/install.sh
 echo dist/install.sh

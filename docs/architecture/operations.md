@@ -68,7 +68,7 @@ Set `TENDER_CONFIG` to use a config file somewhere else.
 
 ## Releases
 
-`scripts/release.sh <version>` cross-builds `tender` for linux/amd64, linux/arm64 and darwin/arm64 into `dist/`, with the version and the release public key built in. It writes a `.sha256` and a `.sig` (base64 Ed25519 signature over the binary) next to each one. It also copies `scripts/node-install.sh` to `dist/install.sh`. It needs only a shell and Go, so it runs the same on a laptop, GitHub or Forgejo. Making the release key is in [release-key.md](release-key.md).
+`scripts/release.sh <version>` cross-builds `tender` for linux/amd64, linux/arm64 and darwin/arm64 into `dist/`, all three at once, with the version and the release public key built in. It writes a `.sha256` and a `.sig` (base64 Ed25519 signature over the binary) next to each one. It also copies `scripts/node-install.sh` to `dist/install.sh`. It needs only a shell and Go, so it runs the same on a laptop, GitHub or Forgejo. Making the release key is in [release-key.md](release-key.md).
 
 ```sh
 go run ./cmd/tender-release keygen /secure/release.key   # once; prints the public key
