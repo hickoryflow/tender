@@ -6,7 +6,7 @@ Reference for commands, config and files. The plain-language guide is in [../use
 
 | Command | What it does |
 | --- | --- |
-| `tender join <roundhouse-url> <token> [--proxy-url URL]` | Runs the doctor checks that can fail before enrolling and stops on a `FAIL`, leaving the join code unused. Then creates the node key, enrolls, writes the config and state, installs and starts the service. `--proxy-url` sets the address Roundhouse uses to reach the proxy, such as a Tailscale name; it defaults to one derived from `listen` |
+| `tender join <roundhouse-url> <token> [--proxy-url URL]` | On WSL, first sets up WSL and Windows (see [WSL setup](#wsl-setup)) and stops if WSL must restart. Then runs the doctor checks that can fail before enrolling and stops on a `FAIL`, leaving the join code unused. Then creates the node key, enrolls, writes the config and state, installs and starts the service. `--proxy-url` sets the address Roundhouse uses to reach the proxy, such as a Tailscale name; it defaults to one derived from `listen` |
 | `tender doctor` | Checks the machine and the node and prints `ok`, `warn` or `FAIL` with a one-sentence fix per check; exits 1 when any check fails. See [Doctor](#doctor) |
 | `tender status` | Connection, placement version, models loaded and queue depth. Needs no root |
 | `tender logs` | Follows the service log (journald or the launchd log). Lifecycle events only |
@@ -31,7 +31,7 @@ The service uses systemd on Linux and WSL and launchd on macOS, restarts on fail
 
 ## Doctor
 
-`internal/doctor` holds the checks; `tender doctor` and `tender join` call them. They only read and explain: Tender never installs drivers or edits Windows settings.
+`internal/doctor` holds the checks; `tender doctor` and `tender join` call them. They only read and explain. The WSL checks read `.wslconfig` and the scheduled tasks through `internal/wslsetup`, the same code `join` uses to set them.
 
 | Check | Fails when | Warns when |
 | --- | --- | --- |
@@ -89,3 +89,18 @@ Nodes install Tender from Roundhouse, so they need no GitHub account, Go or sour
 
 The console's "Add a machine" line is `curl -fsSL <rh>/tender/install.sh | sudo sh -s -- <rh> <join-code>`. The script picks the binary for the machine, checks its checksum, installs it as `/usr/local/bin/tender` and runs `tender join`; extra arguments such as `--proxy-url` go to `join`. On a machine that already joined the same Roundhouse, `join` keeps the node's key and ID, points the service at the new binary and restarts it, so running the install line again replaces Tender in place (for example a dev-key build with a release-key one); runtimes keep running and are adopted, and the join code stays unused. It refuses while an update is on probation, and refuses a different Roundhouse URL until `tender leave`. The checksum only catches a damaged download; trust in the first install comes from HTTPS to your own Roundhouse. Updates after that are checked against the release key built into the binary. `mock-roundhouse -tender-dir dist-layout/` serves the same paths for testing.
 
+
+## WSL setup
+
+On WSL, `tender join` runs `internal/wslsetup` before anything else, through WSL interop. Each step merges into what is there, keeps the user's other settings, line endings and encoding (PowerShell 5 writes UTF-16), and skips what is already done:
+
+| Step | What it writes |
+| --- | --- |
+| systemd | `[boot] systemd=true` in `/etc/wsl.conf` |
+| Stay running | `[general] instanceIdleTimeout=-1` and `[wsl2] vmIdleTimeout=-1` in `%UserProfile%\.wslconfig`, unless already negative |
+| Network | `[wsl2] networkingMode=mirrored` on Windows build 22621 (Windows 11 22H2) or newer, when unset or `nat`; any other mode stays. Older Windows gets a message to use Tailscale inside WSL |
+| Start at sign-in | Task `Start WSL for Tender (<distro>)`, running `wsl.exe -d <distro> --exec /bin/true`, unless a task already runs `wsl.exe -d <distro>`. It is registered with `schtasks /create /xml`, with the logon trigger scoped to the current user (`%USERDOMAIN%\%USERNAME%`): Windows lets only administrators register an any-user logon trigger, and interop runs without elevation |
+
+When it changes either config file it writes `/run/tender-wsl-restart`. While that file exists, or systemd is not running, `join` stops before the doctor checks with "run `wsl --shutdown`, reopen, paste the same line", so the join code stays unused. `/run` is empty after the restart, so the second run goes on to join. systemd configured but not running with no marker means WSL ignored it, and `join` says to run `wsl --update`. Restarting before joining also matters for the proxy URL, which `join` derives from the address that reaches Roundhouse and which changes with mirrored networking.
+
+The distribution name comes from `$WSL_DISTRO_NAME`, or under sudo, which drops it, from `wslpath -w /` (`\\wsl.localhost\<distro>\`). Windows programs not on sudo's `PATH` run from `/mnt/c/Windows/System32`. A failure to reach Windows or to add the task is printed, not fatal; `tender doctor` reports it.

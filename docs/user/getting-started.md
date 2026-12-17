@@ -23,7 +23,7 @@ If the line starts with `sudo tender join` instead, Roundhouse has no Tender rel
 
 ## Windows (through WSL)
 
-Tender runs inside WSL, which is Linux inside Windows. Do this once in Windows first.
+Tender runs inside WSL, which is Linux inside Windows.
 
 1. Open **PowerShell as administrator** and install Ubuntu. Restart if it asks, then open **Ubuntu** from the Start menu and pick a username and password.
 
@@ -31,34 +31,11 @@ Tender runs inside WSL, which is Linux inside Windows. Do this once in Windows f
    wsl --install -d Ubuntu
    ```
 
-2. Keep Linux running and reachable from your network. In PowerShell, run `notepad $HOME\.wslconfig`, paste this, and save:
+2. Paste the line from Roundhouse into Ubuntu, as in the Mac and Linux steps above. Tender sets up Windows and Ubuntu so that the computer keeps working with no window open and starts again when you sign in to Windows.
 
-   ```ini
-   [general]
-   instanceIdleTimeout=-1
+3. The first time, it usually stops and asks you to restart WSL. Open PowerShell (not as administrator), run `wsl --shutdown`, open Ubuntu again and paste the same line again. The join code still works, as long as the hour isn't up.
 
-   [wsl2]
-   vmIdleTimeout=-1
-   networkingMode=mirrored
-   ```
-
-   `networkingMode=mirrored` needs Windows 11. On Windows 10, leave that line out and connect the PC to Roundhouse with Tailscale inside Ubuntu instead.
-
-3. Turn on Linux's service manager. In Ubuntu, run:
-
-   ```sh
-   printf '[boot]\nsystemd=true\n' | sudo tee /etc/wsl.conf
-   ```
-
-   Then in PowerShell run `wsl --shutdown`, and open Ubuntu again.
-
-4. Start Linux whenever you sign in to Windows. In PowerShell:
-
-   ```powershell
-   schtasks /create /tn "Start WSL for Tender" /sc onlogon /tr "wsl.exe -d Ubuntu --exec /bin/true"
-   ```
-
-5. Now paste the line from Roundhouse into Ubuntu, as in the Mac and Linux steps above.
+On Windows 10, other computers can't reach Ubuntu directly, so Tender says to install [Tailscale](https://tailscale.com/download/linux) inside Ubuntu (not only in Windows). Do that before you paste the line the second time.
 
 For an NVIDIA card, install the driver in Windows only, not inside Ubuntu.
 

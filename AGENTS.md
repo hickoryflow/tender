@@ -18,6 +18,7 @@ Tender is the Go node client for Roundhouse. Start at `docs/README.md`; `docs/pl
 | `internal/node` | The running node: heartbeat loop, proxy, placement loop and the local status and control sockets |
 | `internal/config`, `internal/state` | Config file and the local state file |
 | `internal/service` | systemd and launchd install |
+| `internal/wslsetup` | WSL setup from inside WSL: `.wslconfig`, `/etc/wsl.conf` and the Windows sign-in task |
 | `cmd/tender` | The command line |
 | `docs/user/` | Plain-language guides for people running a node. No jargon |
 | `docs/architecture/` | How Tender works, for an engineer or agent picking it up cold. `spikes/` holds Phase 0 findings |

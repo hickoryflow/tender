@@ -1,77 +1,29 @@
 package doctor
 
 import (
-	"bufio"
-	"context"
 	"net"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
-	"time"
+
+	"github.com/hickoryflow/tender/internal/wslsetup"
 )
 
 // windows is what WSL can read of the Windows side: the user's .wslconfig
-// and whether a scheduled task starts WSL when Windows starts.
+// and whether a scheduled task starts this distribution. It reads them as
+// wslsetup, which tender join uses to set them, writes them.
 type windows struct {
 	wslconfig string            // Linux path of %UserProfile%\.wslconfig; empty when the profile was not found
 	settings  map[string]string // "section.key", both lowercase
-	tasks     string            // schtasks output, lowercase
+	tasks     string            // schtasks output
 	tasksErr  error
 }
 
 func readWindows() *windows {
-	w := &windows{settings: map[string]string{}}
-	w.wslconfig = wslconfigPath()
-	if f, err := os.Open(w.wslconfig); err == nil {
-		section := ""
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			switch {
-			case line == "" || line[0] == '#' || line[0] == ';':
-			case line[0] == '[':
-				section = strings.ToLower(strings.Trim(line, "[] "))
-			default:
-				k, v, _ := strings.Cut(line, "=")
-				v, _, _ = strings.Cut(v, "#")
-				w.settings[section+"."+strings.ToLower(strings.TrimSpace(k))] = strings.Trim(strings.TrimSpace(v), `"`)
-			}
-		}
-		f.Close()
-	}
-	out, err := windowsCommand("schtasks.exe", "/query", "/fo", "csv", "/v", "/nh")
-	w.tasks, w.tasksErr = strings.ToLower(out), err
+	w := &windows{wslconfig: wslsetup.WSLConfigPath()}
+	w.settings = wslsetup.ReadConfig(w.wslconfig)
+	w.tasks, w.tasksErr = wslsetup.ListTasks()
 	return w
-}
-
-// wslconfigPath finds %UserProfile%\.wslconfig through Windows interop, or
-// else the only one under /mnt/c/Users.
-func wslconfigPath() string {
-	if profile, err := windowsCommand("cmd.exe", "/c", "echo %USERPROFILE%"); err == nil {
-		profile = strings.TrimSpace(profile)
-		if out, err := exec.Command("wslpath", "-u", profile).Output(); err == nil && !strings.Contains(profile, "%") {
-			return filepath.Join(strings.TrimSpace(string(out)), ".wslconfig")
-		}
-	}
-	if found, _ := filepath.Glob("/mnt/c/Users/*/.wslconfig"); len(found) == 1 {
-		return found[0]
-	}
-	return ""
-}
-
-// windowsCommand runs a Windows program from /mnt/c, since Windows refuses a
-// Linux working directory.
-func windowsCommand(name string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Dir = "/mnt/c"
-	out, err := cmd.Output()
-	return string(out), err
 }
 
 func (w *windows) where() string {
@@ -100,17 +52,17 @@ func (w *windows) idle() Check {
 	return warn(name, "WSL stops this distribution soon after the last window closes (instanceIdleTimeout="+v+"), which takes the node offline", fix)
 }
 
-// startupRe matches a task that runs wsl.exe with arguments, such as
-// "wsl.exe -d Ubuntu --exec true".
-var startupRe = regexp.MustCompile(`\bwsl(\.exe)?"?\s+-`)
-
 func (w *windows) startup() Check {
 	const name = "WSL startup"
-	fix := `In PowerShell, run: schtasks /create /tn "Start WSL for Tender" /sc onlogon /tr "wsl.exe -d <distro> --exec /bin/true"`
+	distro := wslsetup.Distro()
+	if distro == "" {
+		distro = "<distro>"
+	}
+	fix := `In Windows Task Scheduler, add a task that runs "wsl.exe -d ` + distro + ` --exec /bin/true" when you sign in.`
 	switch {
 	case w.tasksErr != nil:
 		return warn(name, "Couldn't list Windows scheduled tasks, so it is unknown whether WSL starts with Windows", fix)
-	case !startupRe.MatchString(w.tasks):
+	case !wslsetup.StartsWSL(w.tasks, distro):
 		return warn(name, "No Windows scheduled task starts WSL, so after a restart the node stays offline until someone opens WSL", fix)
 	}
 	return pass(name, "A Windows scheduled task starts WSL")

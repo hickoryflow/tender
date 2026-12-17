@@ -1,7 +1,8 @@
 // Package doctor checks whether this machine can run a Tender node and, once
 // it has joined, whether the node works. Each check says in plain words what
 // it found and, when something is wrong, the one thing to do about it. Tender
-// never installs drivers or changes Windows settings, so the checks only explain.
+// never installs drivers, so the checks only explain; tender join sets up WSL
+// and Windows through internal/wslsetup, and these checks read the same settings.
 package doctor
 
 import (

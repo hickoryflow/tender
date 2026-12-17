@@ -39,6 +39,7 @@ import (
 	"github.com/hickoryflow/tender/internal/service"
 	"github.com/hickoryflow/tender/internal/state"
 	"github.com/hickoryflow/tender/internal/update"
+	"github.com/hickoryflow/tender/internal/wslsetup"
 )
 
 // version and releaseKey are set at build time with -ldflags
@@ -165,7 +166,17 @@ func join(args []string) error {
 	}
 	rhURL, token := fs.Arg(0), fs.Arg(1)
 
-	// Check everything that can fail before spending the one-time token.
+	// Check everything that can fail before spending the one-time token. On
+	// WSL, set up WSL and Windows first: turning on systemd there needs a
+	// WSL restart, after which the same join line works.
+	if service.IsWSL() {
+		if os.Geteuid() != 0 {
+			return service.ErrNotRoot
+		}
+		if err := wslsetup.Prepare(os.Stdout); err != nil {
+			return err
+		}
+	}
 	mgr, err := service.New()
 	if err != nil {
 		return err

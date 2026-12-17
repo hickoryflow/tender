@@ -109,7 +109,7 @@ WSL could not be tested here: it needs a Windows machine. Everything below comes
 Left for the runtime and install work:
 
 - **GPU:** the NVIDIA runtime adapters should look for `/dev/dxg` and `/usr/lib/wsl/lib/libcuda.so` on WSL, not `/dev/nvidia*`, and report a missing Windows driver clearly.
-- **Idle shutdown and boot:** Tender cannot see `.wslconfig` from inside Linux. `tender join` on WSL should print steps 3 and 4 above, and the first real WSL node should confirm that Tender keeps running with no terminal open.
+- **Idle shutdown and boot:** done. `tender join` on WSL sets up steps 2 to 4 and 6 itself through `internal/wslsetup` (see [operations](../operations.md#wsl-setup)). The task runs at sign-in, not at boot: an "At startup" task needs administrator rights and runs outside the user's session, where the user's WSL distributions are not available. The first real WSL node should still confirm that Tender keeps running with no terminal open.
 
 ## Not confirmed
 
