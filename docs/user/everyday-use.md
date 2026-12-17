@@ -7,8 +7,21 @@ Most of the time you can forget Tender is there. These are the few things you mi
 | See if the computer is connected and which models it is running | `tender status` |
 | Free up the computer for something else, such as gaming or a big job. Tender finishes what it's doing, takes no new work and closes its models so the memory is yours again | `sudo tender drain` |
 | Let the computer take work again. Starting the models can take a few minutes | `sudo tender undrain` |
+| Check that the computer is set up right, and find out what to fix if it isn't | `sudo tender doctor` |
 | See what Tender has been doing, for example to send to your admin | `tender logs` |
 | Remove the computer from Roundhouse for good | `sudo tender leave` |
+
+## If something seems wrong
+
+Run `sudo tender doctor`. It checks the computer and Tender one thing at a time and prints a line for each:
+
+- **ok** means that part is fine.
+- **warn** means Tender works, but not as well as it could. For example, the disk has less room than Tender is allowed to use, or Windows may switch Linux off when no window is open.
+- **FAIL** means Tender can't work until you fix it.
+
+Under each warn or FAIL line is a **Fix:** line that says what to do. Tender never installs graphics card drivers or changes Windows settings for you, so some fixes are steps you take yourself. When you're done, run `sudo tender doctor` again to check.
+
+`tender join` runs the same checks before it connects. If one fails, it stops and your join code stays unused, so you can fix the problem and paste the same line again.
 
 ## Good to know
 

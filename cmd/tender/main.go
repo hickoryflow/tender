@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"github.com/hickoryflow/tender/internal/config"
 	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/control"
+	"github.com/hickoryflow/tender/internal/doctor"
 	"github.com/hickoryflow/tender/internal/identity"
 	"github.com/hickoryflow/tender/internal/node"
 	"github.com/hickoryflow/tender/internal/runtime"
@@ -61,6 +63,7 @@ commands:
   join [--proxy-url URL] <roundhouse-url> <token>
                  enroll this node and start the service
   status         show connection, placement and models
+  doctor         check this machine and say what to fix
   logs           follow the service log
   drain          stop taking new requests
   undrain        take new requests again
@@ -74,7 +77,7 @@ func main() {
 		os.Exit(2)
 	}
 	cmds := map[string]func([]string) error{
-		"join": join, "status": status, "logs": logs, "drain": drain,
+		"join": join, "doctor": doctorCmd, "status": status, "logs": logs, "drain": drain,
 		"undrain": undrain, "leave": leave, "run": run,
 		update.WatchdogCommand: watchdog,
 	}
@@ -194,6 +197,10 @@ func join(args []string) error {
 		return err
 	}
 
+	if doctor.Print(os.Stdout, doctor.Run(doctor.Input{Config: cfg, ConfigPath: cfgPath, ProxyURL: *proxyURL, Joining: true})) > 0 {
+		return errors.New("fix the problems above, then run tender join again; the join code is still unused")
+	}
+
 	id, err := identity.Generate()
 	if err != nil {
 		return err
@@ -209,7 +216,7 @@ func join(args []string) error {
 	if err := id.Save(cfg.KeyFile()); err != nil {
 		return err
 	}
-	st.NodeID, st.RoundhousePublicKey = resp.NodeID, resp.RoundhousePublicKey
+	st.NodeID, st.RoundhousePublicKey, st.ProxyURL = resp.NodeID, resp.RoundhousePublicKey, *proxyURL
 	if err := state.Save(cfg.StateFile, st); err != nil {
 		return err
 	}
@@ -226,6 +233,29 @@ func join(args []string) error {
 		return fmt.Errorf("starting the service: %w", err)
 	}
 	fmt.Println("The tender service is running.")
+	return nil
+}
+
+// doctorCmd runs every check and fails when any check fails, so scripts can
+// use it. Without root it skips the check that Roundhouse accepts the node key.
+func doctorCmd(args []string) error {
+	cfgPath := config.DefaultPath()
+	cfg, err := config.Load(cfgPath)
+	if errors.Is(err, fs.ErrPermission) {
+		// On macOS the config sits in the root-only data directory.
+		return fmt.Errorf("%w; run sudo tender doctor", err)
+	}
+	if err != nil {
+		return err
+	}
+	in := doctor.Input{Config: cfg, ConfigPath: cfgPath}
+	if cfg.RoundhouseURL != "" {
+		// Used for nodes that joined before the state file kept the proxy URL.
+		in.ProxyURL, _ = deriveProxyURL(cfg.Listen, cfg.RoundhouseURL)
+	}
+	if n := doctor.Print(os.Stdout, doctor.Run(in)); n > 0 {
+		return fmt.Errorf("%d of the checks failed", n)
+	}
 	return nil
 }
 

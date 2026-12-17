@@ -30,6 +30,10 @@ type State struct {
 	// verifies inference tokens, so the proxy keeps working while Roundhouse
 	// is unreachable.
 	RoundhousePublicKey string `json:"roundhouse_public_key,omitempty"`
+	// ProxyURL is where Roundhouse reaches this node's proxy, as sent at
+	// enrollment, so tender doctor can check it. Empty for nodes that joined
+	// before Tender kept it.
+	ProxyURL string `json:"proxy_url,omitempty"`
 	// Placement is the last placement Tender applied, or nil before the first one.
 	Placement *contract.Placement `json:"placement,omitempty"`
 	// Models is the inventory of verified model files on disk.

@@ -6,7 +6,8 @@ Reference for commands, config and files. The plain-language guide is in [../use
 
 | Command | What it does |
 | --- | --- |
-| `tender join <roundhouse-url> <token> [--proxy-url URL]` | Creates the node key, enrolls, writes the config and state, installs and starts the service. `--proxy-url` sets the address Roundhouse uses to reach the proxy, such as a Tailscale name; it defaults to one derived from `listen` |
+| `tender join <roundhouse-url> <token> [--proxy-url URL]` | Runs the doctor checks that can fail before enrolling and stops on a `FAIL`, leaving the join code unused. Then creates the node key, enrolls, writes the config and state, installs and starts the service. `--proxy-url` sets the address Roundhouse uses to reach the proxy, such as a Tailscale name; it defaults to one derived from `listen` |
+| `tender doctor` | Checks the machine and the node and prints `ok`, `warn` or `FAIL` with a one-sentence fix per check; exits 1 when any check fails. See [Doctor](#doctor) |
 | `tender status` | Connection, placement version, models loaded and queue depth. Needs no root |
 | `tender logs` | Follows the service log (journald or the launchd log). Lifecycle events only |
 | `tender drain` / `tender undrain` | Drain stops new requests, lets running ones finish, then unloads every model so the machine's memory is free, and ignores placements. Undrain loads the saved placement, fetches any newer one, then takes requests. Heartbeats report `draining`. A restart of Tender ends a drain |
@@ -26,7 +27,28 @@ The service uses systemd on Linux and WSL and launchd on macOS, restarts on fail
 | `model_dir` | `<data>/models` | Where downloaded models are kept |
 | `disk_limit_gb` | `100` | The most space models may use. Tender rejects a placement that would go over it |
 | `runtimes_dir` | `<data>/runtimes` | Where Tender installs runtimes, one directory per version |
-| `state_file` | `<data>/state.json` | The node's ID, the last placement and the model inventory |
+| `state_file` | `<data>/state.json` | The node's ID, the proxy URL it enrolled with, the last placement and the model inventory |
+
+## Doctor
+
+`internal/doctor` holds the checks; `tender doctor` and `tender join` call them. They only read and explain: Tender never installs drivers or edits Windows settings.
+
+| Check | Fails when | Warns when |
+| --- | --- | --- |
+| System | Not Linux x86_64/arm64, WSL 2 or macOS arm64; WSL 1 | |
+| Service manager | No systemd as PID 1 (on WSL: not enabled in `/etc/wsl.conf`) | |
+| GPU | NVIDIA driver loaded but `nvidia-smi` missing or failing (WSL: `/dev/dxg` and `/usr/lib/wsl/lib/nvidia-smi`) | NVIDIA GPU on the PCI bus with no driver loaded; WSL GPU without the Windows NVIDIA driver |
+| Memory | | Under 7 GB |
+| Disk | Free space plus existing model files under 5 GB | That total is below `disk_limit_gb` |
+| Proxy | `listen` is loopback; proxy URL is loopback while Roundhouse is not; port differs from `listen`; before joining, the port is taken | `listen` is one address that the proxy URL does not resolve to |
+| WSL idle | | `.wslconfig` lacks `[general] instanceIdleTimeout` below 0 (systemd does not keep WSL running) |
+| WSL startup | | No Windows scheduled task (`schtasks.exe` through interop) runs `wsl.exe` with arguments |
+| WSL network | | `networkingMode` is not `mirrored` and the proxy URL, or this machine when there is none, has no Tailscale address |
+| Roundhouse (joined) | Signed `GET /api/nodes/{id}/placement` fails: 401 means the key was removed | Without root, only checks that Roundhouse answers |
+| Service (joined) | Not installed or not running | Running but not enabled at boot |
+| Proxy reachable (joined) | Nothing accepts a TCP connection at the proxy URL from this machine | |
+
+`.wslconfig` is found through `cmd.exe /c echo %USERPROFILE%` and `wslpath`, or as the only `/mnt/c/Users/*/.wslconfig`. The proxy URL comes from the state file, which `join` fills in; for nodes that joined before that, doctor derives it as `join` does. `join` skips the joined-only checks. On macOS the config file sits in the root-only data directory, so `tender doctor` needs sudo there.
 
 ## Where files live
 
