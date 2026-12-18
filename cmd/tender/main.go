@@ -72,6 +72,8 @@ commands:
   undrain        take new requests again
   leave          unload models and remove this node
   run            run the service in the foreground (used by systemd and launchd)
+  version [--key]
+                 print this build's version, or with --key its release public key
 `
 
 func main() {
@@ -81,7 +83,7 @@ func main() {
 	}
 	cmds := map[string]func([]string) error{
 		"join": join, "doctor": doctorCmd, "status": status, "logs": logs, "drain": drain,
-		"undrain": undrain, "leave": leave, "run": run,
+		"undrain": undrain, "leave": leave, "run": run, "version": versionCmd,
 		update.WatchdogCommand: watchdog,
 	}
 	cmd, ok := cmds[os.Args[1]]
@@ -97,6 +99,20 @@ func main() {
 		fmt.Fprintf(os.Stderr, "tender %s: %v\n", os.Args[1], err)
 		os.Exit(1)
 	}
+}
+
+// versionCmd prints the version, or with --key the release public key, which
+// install.sh compares before it replaces an installed binary.
+func versionCmd(args []string) error {
+	switch {
+	case len(args) == 0:
+		fmt.Println(version)
+	case len(args) == 1 && args[0] == "--key":
+		fmt.Println(releaseKey)
+	default:
+		return errors.New("usage: tender version [--key]")
+	}
+	return nil
 }
 
 // socketDir holds the status and control sockets of the running service.

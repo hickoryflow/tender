@@ -41,7 +41,7 @@ func TestRealModelOnMac(t *testing.T) {
 	defer cancel()
 
 	began := time.Now()
-	if err := a.Install(ctx, PinnedVersion, "", ""); err != nil {
+	if err := a.Install(ctx, PinnedVersion, nil); err != nil {
 		t.Fatal(err)
 	}
 	inst, ok, err := a.Detect(ctx)

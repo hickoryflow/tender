@@ -2,7 +2,7 @@
 
 Every Tender binary has the public half of one release key built in, and it only installs updates signed with the private half. Whoever holds the private key can push code to every node, so it lives on one offline machine or USB stick and nowhere else, never on the Roundhouse server or in the repository.
 
-Until this key exists, builds are signed with the dev key. They run and join fine, but a node must never take updates signed with it.
+Until this key exists, builds are signed with the dev key and their version ends in `+dev`, which is what those nodes show in Roundhouse. They run and join fine, but a node must never take updates signed with it.
 
 ## Make the key, once
 
@@ -26,4 +26,4 @@ Then load the files in `dist/` into Roundhouse, on the Roundhouse server:
 php artisan tender:release 1.0.0 /path/to/dist
 ```
 
-From then on, new machines install this version with the line shown under **Add a machine**. Existing machines get it with **Update Tender** on their page, if they run a build with the same key. A machine on a dev-key build needs the install line run once more; it keeps its identity and models.
+From then on, new machines install this version with the line shown under **Add a machine**. Existing machines get it with **Update Tender** on their page, if they run a build with the same key. A machine on a dev-key build needs the install line run once more; it keeps its identity and models. The install line won't replace a release-key build with one carrying another key.

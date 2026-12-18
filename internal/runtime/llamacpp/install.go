@@ -12,9 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/download"
 	"github.com/hickoryflow/tender/internal/nvidia"
 	rt "github.com/hickoryflow/tender/internal/runtime"
@@ -81,24 +83,23 @@ func (a *Adapter) accelerator() string {
 func (a *Adapter) installRoot() string { return filepath.Join(a.cfg.RuntimeDir, "llamacpp") }
 
 // Install downloads, verifies and unpacks the pinned build into
-// RuntimeDir/llamacpp/<version>. With source set, Tender downloads that one
-// package from Roundhouse's cache instead of the GitHub archives, and verifies
-// it against sourceSHA256, since Roundhouse builds it (merging the CUDA build's
-// two archives into one).
-func (a *Adapter) Install(ctx context.Context, version, source, sourceSHA256 string) error {
+// RuntimeDir/llamacpp/<version>. With sources, Tender downloads the archives
+// from Roundhouse's cache instead of GitHub, but only when their hashes are
+// exactly the pinned set for this machine, so Roundhouse cannot choose what
+// runs. A lone runtime_source from an older Roundhouse matches only a
+// single-archive build.
+func (a *Adapter) Install(ctx context.Context, version string, sources []contract.RuntimeArchive) error {
 	accel := a.accelerator()
 	key := runtime.GOOS + "/" + runtime.GOARCH + "/" + accel
 	v, ok := pins[version][key]
 	if !ok {
 		return fmt.Errorf("llamacpp: no pinned build of %q for %s", version, key)
 	}
-	archives := v.archives
-	if source != "" {
-		if sourceSHA256 == "" {
-			return fmt.Errorf("llamacpp: the placement has a runtime_source but no runtime_sha256")
-		}
-		archives = []archive{{"llama-" + version + "-" + accel + "-package.tar.gz", sourceSHA256}}
+	urls, err := archiveURLs(version, v.archives, sources)
+	if err != nil {
+		return fmt.Errorf("llamacpp: %s %s: %w", version, key, err)
 	}
+	archives := v.archives
 	dir := filepath.Join(a.installRoot(), version)
 	if m, err := readMarker(dir); err == nil && m.Accelerator == accel {
 		return nil
@@ -113,11 +114,8 @@ func (a *Adapter) Install(ctx context.Context, version, source, sourceSHA256 str
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	for _, ar := range archives {
-		url := releaseURL + version + "/" + ar.name
-		if source != "" {
-			url = source
-		}
+	for i, ar := range archives {
+		url := urls[i]
 		path := filepath.Join(dlDir, ar.name)
 		if err := download.Fetch(ctx, a.cfg.HTTPClient, url, path, ar.sha256, nil); err != nil {
 			return fmt.Errorf("llamacpp install: %w", err)
@@ -154,6 +152,30 @@ func (a *Adapter) Install(ctx context.Context, version, source, sourceSHA256 str
 		os.Remove(filepath.Join(dlDir, ar.name))
 	}
 	return nil
+}
+
+// archiveURLs returns where to download each pinned archive: GitHub without
+// sources, or the source whose hash is that archive's pin. Sources must be
+// exactly the pinned set, in any order.
+func archiveURLs(version string, pinned []archive, sources []contract.RuntimeArchive) ([]string, error) {
+	urls := make([]string, len(pinned))
+	if len(sources) == 0 {
+		for i, ar := range pinned {
+			urls[i] = releaseURL + version + "/" + ar.name
+		}
+		return urls, nil
+	}
+	if len(sources) != len(pinned) {
+		return nil, fmt.Errorf("the placement offers %d runtime archives; this Tender pins %d", len(sources), len(pinned))
+	}
+	for _, src := range sources {
+		i := slices.IndexFunc(pinned, func(ar archive) bool { return strings.EqualFold(ar.sha256, src.SHA256) })
+		if i < 0 || urls[i] != "" {
+			return nil, fmt.Errorf("runtime archive %s is not one this Tender pins", src.SHA256)
+		}
+		urls[i] = src.Source
+	}
+	return urls, nil
 }
 
 // Detect reports the newest complete install.

@@ -96,7 +96,7 @@ func TestRealModelLoadUnloadReload(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	if err := a.Install(ctx, PinnedVersion, "", ""); err != nil {
+	if err := a.Install(ctx, PinnedVersion, nil); err != nil {
 		t.Fatal(err)
 	}
 	if inst, ok, err := a.Detect(ctx); err != nil || !ok || inst.Version != PinnedVersion {

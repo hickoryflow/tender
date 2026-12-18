@@ -480,7 +480,12 @@ func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
 		return fmt.Errorf("detecting %s: %w", m.Runtime, err)
 	}
 	if !ok || inst.Version != m.RuntimeVersion {
-		if err := ad.Install(ctx, m.RuntimeVersion, m.RuntimeSource, m.RuntimeSHA256); err != nil {
+		sources := m.RuntimeSources
+		if len(sources) == 0 && m.RuntimeSource != "" {
+			// A Roundhouse on a contract before 1.7.0 sends one package.
+			sources = []contract.RuntimeArchive{{Source: m.RuntimeSource, SHA256: m.RuntimeSHA256}}
+		}
+		if err := ad.Install(ctx, m.RuntimeVersion, sources); err != nil {
 			return fmt.Errorf("installing %s %s: %w", m.Runtime, m.RuntimeVersion, err)
 		}
 		l.report(contract.Event{Type: contract.EventRuntimeInstalled, Runtime: m.Runtime, Detail: m.RuntimeVersion})

@@ -99,16 +99,16 @@ func gpuMemoryMB(ctx context.Context) (int64, error) {
 }
 
 // Install installs vLLM into RuntimeDir/vllm/<version>. The CUDA build needs
-// the NVIDIA driver, which Install checks before downloading anything. source
-// is not supported yet: vLLM is a set of Python wheels, not one package.
-func (a *Adapter) Install(ctx context.Context, version, source, sourceSHA256 string) error {
+// the NVIDIA driver, which Install checks before downloading anything.
+// sources are not supported yet: vLLM is a set of Python wheels.
+func (a *Adapter) Install(ctx context.Context, version string, sources []contract.RuntimeArchive) error {
 	if runtime.GOOS != "linux" {
 		return fmt.Errorf("vllm: needs Linux or WSL, not %s", runtime.GOOS)
 	}
 	if version != PinnedVersion {
 		return fmt.Errorf("vllm: no pinned build of %q (this Tender pins %s)", version, PinnedVersion)
 	}
-	if source != "" {
+	if len(sources) > 0 {
 		return fmt.Errorf("vllm: installing from runtime_source is not supported; vLLM installs from PyPI")
 	}
 	accel := a.accelerator()

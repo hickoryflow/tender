@@ -4,9 +4,11 @@
 //
 // The steps, with the node draining in between:
 //
-//  1. Fetch downloads the binary from the signed cache link, checks its
-//     SHA-256, and verifies its Ed25519 signature with the release key built
-//     into the running binary. Roundhouse cannot sign releases.
+//  1. Fetch refuses a version older than the running one, verifies the
+//     Ed25519 release signature over the version and SHA-256 with the release
+//     key built into the running binary, then downloads the binary from the
+//     signed cache link and checks its SHA-256. Roundhouse cannot sign
+//     releases.
 //  2. Install copies the running binary to <binary>.previous, writes a marker
 //     file that says an update is on probation, installs the watchdog from the
 //     previous binary as its own service, and moves the new binary into
@@ -28,6 +30,7 @@
 package update
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -38,6 +41,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -62,8 +67,9 @@ const (
 )
 
 // ErrRejected wraps a Fetch failure that retrying cannot fix: a signature
-// mismatch or a build with no release key. A checksum mismatch is not one,
-// since a captive portal or a damaged download causes it.
+// mismatch, a version older than the running one, or a build with no release
+// key. A checksum mismatch is not one, since a captive portal or a damaged
+// download causes it.
 var ErrRejected = errors.New("update rejected")
 
 // Marker is the update.json file in the state directory.
@@ -75,6 +81,14 @@ type Marker struct {
 	Previous  string        `json:"previous"`
 	Probation time.Duration `json:"probation"` // how long the watchdog waits from its start
 	Reason    string        `json:"reason,omitempty"`
+}
+
+// Message is what the release key signs for a version: "tender " + version +
+// "\n" + the binary's SHA-256 in lowercase hex + "\n". Signing the version
+// keeps a signed binary from being offered as another version, such as an old
+// one with a known bug offered as a newer one.
+func Message(version, sha256 string) []byte {
+	return []byte("tender " + version + "\n" + strings.ToLower(sha256) + "\n")
 }
 
 // Verify checks sig, a base64 Ed25519 signature over data, against key.
@@ -177,8 +191,9 @@ func (u *Updater) reject(version string, err error) error {
 	return fmt.Errorf("%w: %w", ErrRejected, err)
 }
 
-// Fetch downloads the binary for version and verifies its checksum and
-// release signature. It returns the path of the verified file.
+// Fetch checks that version is no older than the running one and that its
+// release signature matches, then downloads the binary and checks its
+// SHA-256. It returns the path of the verified file.
 func (u *Updater) Fetch(ctx context.Context, version string, upd contract.TenderUpdate) (string, error) {
 	if len(u.Key) != ed25519.PublicKeySize {
 		return "", u.reject(version, errors.New("update: this build has no release key, so it cannot verify updates"))
@@ -187,19 +202,97 @@ func (u *Updater) Fetch(ctx context.Context, version string, upd contract.Tender
 	if version == "" || !filepath.IsLocal(name) || strings.ContainsAny(version, `/\`) {
 		return "", fmt.Errorf("update: bad version %q", version)
 	}
+	// A build without a semantic version, such as "dev", takes any version.
+	if _, ok := parseVersion(u.Version); ok {
+		if c, ok := compareVersions(version, u.Version); !ok {
+			return "", u.reject(version, fmt.Errorf("update: %q is not a semantic version", version))
+		} else if c < 0 {
+			return "", u.reject(version, fmt.Errorf("update: %s is older than the running %s", version, u.Version))
+		}
+	}
+	if err := Verify(u.Key, Message(version, upd.SHA256), upd.Signature); err != nil {
+		return "", u.reject(version, err)
+	}
 	path := filepath.Join(u.Dir, "updates", name)
 	if err := download.Fetch(ctx, u.HTTP, upd.Source, path, upd.SHA256, nil); err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	if err := Verify(u.Key, data, upd.Signature); err != nil {
-		os.Remove(path)
-		return "", u.reject(version, err)
-	}
 	return path, nil
+}
+
+// compareVersions compares semantic versions a and b as -1, 0 or 1, ignoring
+// build metadata such as +dev. ok is false when either is not a semantic
+// version, such as "dev" for a build without a version.
+func compareVersions(a, b string) (c int, ok bool) {
+	pa, oka := parseVersion(a)
+	pb, okb := parseVersion(b)
+	if !oka || !okb {
+		return 0, false
+	}
+	for i := range 3 {
+		if c := cmp.Compare(pa.core[i], pb.core[i]); c != 0 {
+			return c, true
+		}
+	}
+	// A pre-release sorts before its release, and identifiers compare one by
+	// one: numbers numerically and below text, text in ASCII order.
+	switch {
+	case pa.pre == nil && pb.pre == nil:
+		return 0, true
+	case pa.pre == nil:
+		return 1, true
+	case pb.pre == nil:
+		return -1, true
+	}
+	for i := 0; i < len(pa.pre) && i < len(pb.pre); i++ {
+		x, y := pa.pre[i], pb.pre[i]
+		nx, errx := strconv.ParseUint(x, 10, 64)
+		ny, erry := strconv.ParseUint(y, 10, 64)
+		var c int
+		switch {
+		case errx == nil && erry == nil:
+			c = cmp.Compare(nx, ny)
+		case errx == nil:
+			c = -1
+		case erry == nil:
+			c = 1
+		default:
+			c = strings.Compare(x, y)
+		}
+		if c != 0 {
+			return c, true
+		}
+	}
+	return cmp.Compare(len(pa.pre), len(pb.pre)), true
+}
+
+type semver struct {
+	core [3]uint64
+	pre  []string
+}
+
+func parseVersion(v string) (semver, bool) {
+	var s semver
+	v, _, _ = strings.Cut(v, "+")
+	v, pre, hasPre := strings.Cut(v, "-")
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return s, false
+	}
+	for i, p := range parts {
+		n, err := strconv.ParseUint(p, 10, 64)
+		if err != nil {
+			return s, false
+		}
+		s.core[i] = n
+	}
+	if hasPre {
+		s.pre = strings.Split(pre, ".")
+		if slices.Contains(s.pre, "") {
+			return s, false
+		}
+	}
+	return s, true
 }
 
 // Install puts the verified binary at path in place of Binary, keeps the

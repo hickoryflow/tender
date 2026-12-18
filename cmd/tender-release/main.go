@@ -5,17 +5,24 @@
 //
 //	tender-release keygen <key-file>         write a new private key, print the public key
 //	tender-release pubkey <key-file>         print the base64 public key
-//	tender-release sign <key-file> <file>    print the base64 signature of file
+//	tender-release sign <key-file> <version> <binary>
+//	                                         print the base64 signature of the
+//	                                         update message for version and the
+//	                                         binary's SHA-256 (update.Message)
 package main
 
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/hickoryflow/tender/internal/update"
 )
 
 func main() {
@@ -27,7 +34,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return errors.New("usage: tender-release keygen|pubkey <key-file> | sign <key-file> <file>")
+		return errors.New("usage: tender-release keygen|pubkey <key-file> | sign <key-file> <version> <binary>")
 	}
 	switch args[0] {
 	case "keygen":
@@ -54,18 +61,20 @@ func run(args []string) error {
 		}
 		fmt.Println(base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey)))
 	case "sign":
-		if len(args) != 3 {
-			return errors.New("usage: tender-release sign <key-file> <file>")
+		if len(args) != 4 {
+			return errors.New("usage: tender-release sign <key-file> <version> <binary>")
 		}
 		key, err := load(args[1])
 		if err != nil {
 			return err
 		}
-		data, err := os.ReadFile(args[2])
+		data, err := os.ReadFile(args[3])
 		if err != nil {
 			return err
 		}
-		fmt.Println(base64.StdEncoding.EncodeToString(ed25519.Sign(key, data)))
+		sum := sha256.Sum256(data)
+		msg := update.Message(args[2], hex.EncodeToString(sum[:]))
+		fmt.Println(base64.StdEncoding.EncodeToString(ed25519.Sign(key, msg)))
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}

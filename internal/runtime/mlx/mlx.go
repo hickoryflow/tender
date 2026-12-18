@@ -96,16 +96,16 @@ func preflight(ctx context.Context) error {
 }
 
 // Install installs mlx-lm into RuntimeDir/mlx/<version> and checks that MLX
-// finds a Metal GPU. source is not supported yet: mlx-lm is a set of Python
-// wheels, not one package.
-func (a *Adapter) Install(ctx context.Context, version, source, sourceSHA256 string) error {
+// finds a Metal GPU. sources are not supported yet: mlx-lm is a set of Python
+// wheels.
+func (a *Adapter) Install(ctx context.Context, version string, sources []contract.RuntimeArchive) error {
 	if err := preflight(ctx); err != nil {
 		return err
 	}
 	if version != PinnedVersion {
 		return fmt.Errorf("mlx: no pinned build of %q (this Tender pins %s)", version, PinnedVersion)
 	}
-	if source != "" {
+	if len(sources) > 0 {
 		return fmt.Errorf("mlx: installing from runtime_source is not supported; mlx-lm installs from PyPI")
 	}
 	dir := filepath.Join(a.installRoot(), version)

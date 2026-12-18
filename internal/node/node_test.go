@@ -3,7 +3,9 @@ package node_test
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -303,7 +305,11 @@ func TestCrashOutageAndUpdate(t *testing.T) {
 	// installed after the drain and ends Run.
 	newBin := []byte("new tender")
 	_, forger, _ := ed25519.GenerateKey(nil)
-	mock.SetTenderUpdate(nodeID, "0.0.1-test", newBin, base64.StdEncoding.EncodeToString(ed25519.Sign(forger, newBin)))
+	newSum := sha256.Sum256(newBin)
+	sign := func(k ed25519.PrivateKey, version string) string {
+		return base64.StdEncoding.EncodeToString(ed25519.Sign(k, update.Message(version, hex.EncodeToString(newSum[:]))))
+	}
+	mock.SetTenderUpdate(nodeID, "0.0.1-test", newBin, sign(forger, "0.0.1-test"))
 	waitFor(t, "the forged update reported", func() bool {
 		return slices.ContainsFunc(mock.Events(nodeID), func(e contract.Event) bool {
 			return e.Type == contract.EventFailed && strings.Contains(e.Detail, "signature") &&
@@ -315,7 +321,7 @@ func TestCrashOutageAndUpdate(t *testing.T) {
 	}
 	// The node refuses 0.0.1-test from now on, so the signed release goes
 	// out as another version.
-	mock.SetTenderUpdate(nodeID, "0.0.2-test", newBin, base64.StdEncoding.EncodeToString(ed25519.Sign(releaseKey, newBin)))
+	mock.SetTenderUpdate(nodeID, "0.0.2-test", newBin, sign(releaseKey, "0.0.2-test"))
 	waitFor(t, "the update installed", func() bool { b, _ := os.ReadFile(bin); return string(b) == "new tender" })
 	waitFor(t, "Run to end so the service manager starts the new binary", func() bool {
 		code, _ := infer(t, mock, nodeID, proxyURL, "alpha")

@@ -68,14 +68,14 @@ Set `TENDER_CONFIG` to use a config file somewhere else.
 
 ## Releases
 
-`scripts/release.sh <version>` cross-builds `tender` for linux/amd64, linux/arm64 and darwin/arm64 into `dist/`, all three at once, with the version and the release public key built in. It writes a `.sha256` and a `.sig` (base64 Ed25519 signature over the binary) next to each one. It also copies `scripts/node-install.sh` to `dist/install.sh`. It needs only a shell and Go, so it runs the same on a laptop, GitHub or Forgejo. Making the release key is in [release-key.md](release-key.md).
+`scripts/release.sh <version>` cross-builds `tender` for linux/amd64, linux/arm64 and darwin/arm64 into `dist/`, all three at once, with the version and the release public key built in. It writes a `.sha256` and a `.sig` (base64 Ed25519 signature over `"tender <version>\n<sha256>\n"`, from `tender-release sign <key> <version> <binary>`) next to each one. It also copies `scripts/node-install.sh` to `dist/install.sh`. It needs only a shell and Go, so it runs the same on a laptop, GitHub or Forgejo. Making the release key is in [release-key.md](release-key.md).
 
 ```sh
 go run ./cmd/tender-release keygen /secure/release.key   # once; prints the public key
 RELEASE_KEY=/secure/release.key sh scripts/release.sh 1.2.0
 ```
 
-Without `RELEASE_KEY` the script signs with the dev key and warns; those binaries must not reach a real node. Roundhouse serves the binary from its cache and passes the `.sha256` and `.sig` contents in `tender_update`. The mock does the same through `PUT /admin/nodes/{id}/tender-update?version=V&signature=S` with the binary as the body.
+Without `RELEASE_KEY` the script signs with the dev key, adds `+dev` to the version (the version those nodes report) and warns; those binaries must not reach a real node. With `RELEASE_KEY` it refuses a `+dev` version. Roundhouse serves the binary from its cache and passes the `.sha256` and `.sig` contents in `tender_update`. The mock does the same through `PUT /admin/nodes/{id}/tender-update?version=V&signature=S` with the binary as the body.
 
 ## Installing from Roundhouse
 
@@ -87,7 +87,7 @@ Nodes install Tender from Roundhouse, so they need no GitHub account, Go or sour
 | `/tender/tender-<os>-<arch>` | `dist/tender-<version>-<os>-<arch>`, for `linux-amd64`, `linux-arm64` and `darwin-arm64` |
 | `/tender/tender-<os>-<arch>.sha256` | its `.sha256` |
 
-The console's "Add a machine" line is `curl -fsSL <rh>/tender/install.sh | sudo sh -s -- <rh> <join-code>`. The script picks the binary for the machine and checks its checksum. It stages the binary as `/usr/local/bin/.tender.new` and runs `join --check` from it, which refuses while an update is on probation and refuses a different Roundhouse URL until `tender leave`; a refusal leaves the installed binary alone. Then it moves the binary to `/usr/local/bin/tender` and runs `tender join` with the code in `TENDER_JOIN_CODE`, so the code is out of the process list during the doctor check. It still shows in the install line itself, so in `sudo`'s log and the shell history; the code works once, for an hour. Extra arguments such as `--proxy-url` go to `join`.
+The console's "Add a machine" line is `curl -fsSL <rh>/tender/install.sh | sudo sh -s -- <rh> <join-code>`. The script picks the binary for the machine and checks its checksum. It stages the binary as `/usr/local/bin/.tender.new`. When the installed build has a real release key (not `+dev`), it compares `tender version --key` of both binaries and refuses one with another key, so the install line can't change who may update a node. Then it runs `join --check` from the staged binary, which refuses while an update is on probation and refuses a different Roundhouse URL until `tender leave`; a refusal leaves the installed binary alone. Then it moves the binary to `/usr/local/bin/tender` and runs `tender join` with the code in `TENDER_JOIN_CODE`, so the code is out of the process list during the doctor check. It still shows in the install line itself, so in `sudo`'s log and the shell history; the code works once, for an hour. Extra arguments such as `--proxy-url` go to `join`.
 
 On a machine that already joined the same Roundhouse, `join` first makes a signed placement call. If Roundhouse accepts it, `join` keeps the node's key and ID, points the service at the new binary and restarts it, so running the install line again replaces Tender in place (for example a dev-key build with a release-key one); runtimes keep running and are adopted, and the join code stays unused. A `--proxy-url` there is saved for `tender doctor`, but Roundhouse keeps the URL from enrollment. If Roundhouse answers 401, as after an admin revoked the node, `join` stops the service and joins as a new node with the code given; the new key and state replace the old ones only once enrollment succeeds. A 401 whose `Date` header is more than 60 seconds from the local clock is a clock problem, not a revoke, so `join` stops and says to fix the time, keeping the identity and the code unused; `tender doctor` tells the two apart the same way. Any other failure stops `join` with the code unused.
 

@@ -49,9 +49,10 @@ func TestUpdateSignatureAndRollback(t *testing.T) {
 	}))
 	defer srv.Close()
 	sum := sha256.Sum256(newBin)
-	good := base64.StdEncoding.EncodeToString(ed25519.Sign(key, newBin))
 	_, otherKey, _ := ed25519.GenerateKey(nil)
-	forged := base64.StdEncoding.EncodeToString(ed25519.Sign(otherKey, newBin))
+	sign := func(k ed25519.PrivateKey, version string) string {
+		return base64.StdEncoding.EncodeToString(ed25519.Sign(k, Message(version, hex.EncodeToString(sum[:]))))
+	}
 
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tender")
@@ -73,36 +74,45 @@ func TestUpdateSignatureAndRollback(t *testing.T) {
 	blocked := func(u *Updater, version string) bool { _, ok := u.Blocked(version); return ok }
 
 	// A checksum mismatch is not final: the version can be tried again.
-	old := newUpdater("1.0")
-	upd.Signature = good
-	if _, err := old.Fetch(ctx, "2.0", upd); err == nil || errors.Is(err, ErrRejected) || blocked(old, "2.0") {
-		t.Fatalf("Fetch through a captive portal = %v, blocked %v; want a retryable error", err, blocked(old, "2.0"))
+	old := newUpdater("1.0.0")
+	upd.Signature = sign(key, "2.0.0")
+	if _, err := old.Fetch(ctx, "2.0.0", upd); err == nil || errors.Is(err, ErrRejected) || blocked(old, "2.0.0") {
+		t.Fatalf("Fetch through a captive portal = %v, blocked %v; want a retryable error", err, blocked(old, "2.0.0"))
 	}
 	portal = false
 
 	// A signature from another key, such as one a compromised Roundhouse
 	// made, is refused and leaves nothing behind.
-	upd.Signature = forged
-	if _, err := old.Fetch(ctx, "2.0", upd); !errors.Is(err, ErrRejected) {
+	// A release signature binds the version: 2.0.0's cannot install as 2.0.1.
+	if _, err := old.Fetch(ctx, "2.0.1", upd); !errors.Is(err, ErrRejected) {
+		t.Fatalf("Fetch of 2.0.0's binary offered as 2.0.1 = %v, want ErrRejected", err)
+	}
+	// A validly signed older version is refused; +dev build metadata is ignored.
+	upd.Signature = sign(key, "0.9.0")
+	if _, err := newUpdater("1.0.0+dev").Fetch(ctx, "0.9.0", upd); !errors.Is(err, ErrRejected) {
+		t.Fatalf("Fetch of a downgrade = %v, want ErrRejected", err)
+	}
+	upd.Signature = sign(otherKey, "2.0.0")
+	if _, err := old.Fetch(ctx, "2.0.0", upd); !errors.Is(err, ErrRejected) {
 		t.Fatalf("Fetch of a binary signed with another key = %v, want ErrRejected", err)
 	}
-	if !blocked(old, "2.0") || blocked(old, "2.1") {
+	if !blocked(old, "2.0.0") || blocked(old, "2.1.0") {
 		t.Fatal("want 2.0 blocked after its rejection and 2.1 allowed")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "updates", "tender-2.0")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "updates", "tender-2.0.0")); !os.IsNotExist(err) {
 		t.Fatal("refused binary left on disk")
 	}
-	if _, err := (&Updater{Binary: bin, Dir: dir, Version: "1.0"}).Fetch(ctx, "2.0", upd); err == nil {
+	if _, err := (&Updater{Binary: bin, Dir: dir, Version: "1.0.0"}).Fetch(ctx, "2.0.0", upd); err == nil {
 		t.Fatal("a build without a release key accepted an update")
 	}
 
 	// A good signature installs, keeping the old binary for rollback.
-	upd.Signature = good
-	path, err := old.Fetch(ctx, "2.0", upd)
+	upd.Signature = sign(key, "2.0.0")
+	path, err := old.Fetch(ctx, "2.0.0", upd)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := old.Install(path, "2.0"); err != nil {
+	if err := old.Install(path, "2.0.0"); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(bin); string(b) != string(newBin) || spawned != 1 {
@@ -118,26 +128,27 @@ func TestUpdateSignatureAndRollback(t *testing.T) {
 	if b, _ := os.ReadFile(bin); string(b) != "#!old tender 1.0" || restarts != 1 {
 		t.Fatalf("after rollback: binary %q, restarts %d", b, restarts)
 	}
-	back := newUpdater("1.0")
+	back := newUpdater("1.0.0")
 	back.Resume()
-	if ev, ok := back.Blocked("2.0"); !ok || ev.Type != contract.EventFailed || !strings.Contains(ev.Detail, "rolled back") ||
-		ev.TenderVersion != "2.0" || ev.UpdateResult != contract.UpdateRolledBack {
+	if ev, ok := back.Blocked("2.0.0"); !ok || ev.Type != contract.EventFailed || !strings.Contains(ev.Detail, "rolled back") ||
+		ev.TenderVersion != "2.0.0" || ev.UpdateResult != contract.UpdateRolledBack {
 		t.Fatalf("Blocked after rollback = %+v, %v; want the rolled_back event", ev, ok)
 	}
-	if blocked(back, "2.1") {
+	if blocked(back, "2.1.0") {
 		t.Fatal("want 2.1 allowed after the rollback of 2.0")
 	}
 
 	// A new binary that sends a healthy heartbeat keeps its place.
-	path, err = back.Fetch(ctx, "2.1", upd)
+	upd.Signature = sign(key, "2.1.0")
+	path, err = back.Fetch(ctx, "2.1.0", upd)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := back.Install(path, "2.1"); err != nil {
+	if err := back.Install(path, "2.1.0"); err != nil {
 		t.Fatal(err)
 	}
 	unwatched = 0
-	newUpdater("2.1").Healthy()
+	newUpdater("2.1.0").Healthy()
 	if unwatched != 1 {
 		t.Fatalf("Healthy removed the watchdog service %d times, want 1", unwatched)
 	}

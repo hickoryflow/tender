@@ -35,10 +35,11 @@ type Adapter interface {
 	Name() contract.RuntimeName
 
 	// Install installs the pinned runtime version into its own directory.
-	// When source (a signed cache link) is given, it downloads that one
-	// package instead and verifies it against sourceSHA256. It reports a clear
-	// error when GPU drivers the runtime needs are missing.
-	Install(ctx context.Context, version, source, sourceSHA256 string) error
+	// When sources (signed cache links to the upstream archives) are given,
+	// it downloads them instead, and only when their hashes are exactly the
+	// set this build pins. It reports a clear error when GPU drivers the
+	// runtime needs are missing.
+	Install(ctx context.Context, version string, sources []contract.RuntimeArchive) error
 	// Detect reports the installed runtime, or ok=false when none is installed.
 	Detect(ctx context.Context) (inst Install, ok bool, err error)
 	// ListModels lists the models on disk that this runtime can load.

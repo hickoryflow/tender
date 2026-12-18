@@ -48,13 +48,30 @@ if [ "$got" != "$want" ]; then
   exit 1
 fi
 
-# Ask the new binary whether join would refuse, such as for another
-# Roundhouse or during an update's probation, before it replaces Tender.
-# It is staged beside the old one, as /tmp may not allow running programs.
 install -d /usr/local/bin
 new=/usr/local/bin/.tender.new
 trap 'rm -rf "$tmp" "$new"' EXIT
 install -m 0755 "$tmp/tender" "$new"
+
+# A build with a real release key is only replaced by one with the same key, so
+# this line cannot swap the key nodes trust for updates. Dev builds (+dev) and
+# builds older than `tender version` can be replaced by anything.
+old=/usr/local/bin/tender
+if [ -x "$old" ] && old_key="$("$old" version --key 2>/dev/null)" && [ -n "$old_key" ]; then
+  case "$("$old" version)" in
+    *+dev) ;;
+    *)
+      if [ "$("$new" version --key)" != "$old_key" ]; then
+        echo "The installed Tender trusts another release key, so this would change who can update it. To replace it anyway, run 'sudo tender leave' and delete /usr/local/bin/tender first." >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
+
+# Ask the new binary whether join would refuse, such as for another
+# Roundhouse or during an update's probation, before it replaces Tender.
+# It is staged beside the old one, as /tmp may not allow running programs.
 "$new" join --check "$@" "$rh"
 mv -f "$new" /usr/local/bin/tender
 echo "Installed /usr/local/bin/tender"
