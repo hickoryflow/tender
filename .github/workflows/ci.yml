@@ -11,16 +11,4 @@ jobs:
     container: golang:1.27.5
     steps:
       - uses: actions/checkout@v4
-      # Go's module and build caches, the two paths the golang image uses. Each
-      # run saves under its commit and restores the newest one, so only changed
-      # packages compile. Forgejo runners serve actions/cache too.
-      - uses: actions/cache@v4
-        with:
-          path: |
-            /go/pkg/mod
-            /root/.cache/go-build
-          key: go-1.27.5-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-1.27.5-${{ hashFiles('go.sum') }}-
-            go-1.27.5-
       - run: git config --global --add safe.directory "$PWD" && sh ci.sh ${{ github.event_name == 'push' && 'main' || '' }}
