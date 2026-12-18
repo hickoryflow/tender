@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/hickoryflow/tender/internal/download"
+	"github.com/hickoryflow/tender/internal/nvidia"
 	rt "github.com/hickoryflow/tender/internal/runtime"
 )
 
@@ -62,8 +63,8 @@ type marker struct {
 
 const markerFile = "tender-install.json"
 
-// accelerator picks the build for this machine: CUDA when the NVIDIA kernel
-// driver is loaded, Metal on Apple silicon, CPU otherwise.
+// accelerator picks the build for this machine: CUDA when nvidia.Present
+// finds a GPU (Linux or WSL), Metal on Apple silicon, CPU otherwise.
 func (a *Adapter) accelerator() string {
 	if a.cfg.Accelerator != "" {
 		return a.cfg.Accelerator
@@ -71,7 +72,7 @@ func (a *Adapter) accelerator() string {
 	switch {
 	case runtime.GOOS == "darwin":
 		return "metal"
-	case fileExists("/proc/driver/nvidia/version"):
+	case nvidia.Present():
 		return "cuda"
 	}
 	return "cpu"

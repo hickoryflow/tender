@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/hickoryflow/tender/internal/contract"
+	"github.com/hickoryflow/tender/internal/nvidia"
 	rt "github.com/hickoryflow/tender/internal/runtime"
 	"github.com/hickoryflow/tender/internal/runtime/pyrt"
 	"github.com/hickoryflow/tender/internal/runtime/supervise"
@@ -81,8 +82,8 @@ func (a *Adapter) accelerator() string {
 // gpuMemoryMB checks the NVIDIA driver and returns the first GPU's total
 // memory. vLLM ships its own CUDA runtime; only the driver is the owner's.
 func gpuMemoryMB(ctx context.Context) (int64, error) {
-	path, err := exec.LookPath("nvidia-smi")
-	if err != nil {
+	path := nvidia.SMI()
+	if path == "" {
 		return 0, fmt.Errorf("vllm: no NVIDIA driver found (nvidia-smi is missing); install the NVIDIA driver first")
 	}
 	out, err := exec.CommandContext(ctx, path, "--query-gpu=memory.total", "--format=csv,noheader,nounits").CombinedOutput()

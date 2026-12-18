@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/hickoryflow/tender/internal/download"
+	"github.com/hickoryflow/tender/internal/nvidia"
 	rt "github.com/hickoryflow/tender/internal/runtime"
 )
 
@@ -209,7 +210,7 @@ func cleanEnv() []string {
 			env = append(env, kv)
 		}
 	}
-	return env
+	return nvidia.Env(env)
 }
 
 // tail returns the end of a command's output for an error message.

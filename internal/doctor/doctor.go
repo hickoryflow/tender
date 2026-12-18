@@ -27,6 +27,7 @@ import (
 	"github.com/hickoryflow/tender/internal/control"
 	"github.com/hickoryflow/tender/internal/identity"
 	"github.com/hickoryflow/tender/internal/node"
+	"github.com/hickoryflow/tender/internal/nvidia"
 	"github.com/hickoryflow/tender/internal/service"
 	"github.com/hickoryflow/tender/internal/state"
 )
@@ -168,11 +169,8 @@ func gpu(wsl bool) Check {
 	if goruntime.GOOS == "darwin" {
 		return pass(name, "Apple silicon; models use its shared memory")
 	}
-	smi, _ := exec.LookPath("nvidia-smi")
+	smi := nvidia.SMI()
 	if wsl {
-		if smi == "" && fileExists("/usr/lib/wsl/lib/nvidia-smi") {
-			smi = "/usr/lib/wsl/lib/nvidia-smi"
-		}
 		if !fileExists("/dev/dxg") {
 			return pass(name, "Windows shares no GPU with WSL; models run on the CPU")
 		}
@@ -184,7 +182,7 @@ func gpu(wsl bool) Check {
 		if !nvidiaPCI() {
 			return pass(name, "No NVIDIA GPU; models run on the CPU")
 		}
-		if !fileExists("/proc/driver/nvidia/version") {
+		if !fileExists("/proc/driver/nvidia") {
 			return warn(name, "An NVIDIA GPU is installed, but its driver is not loaded, so models run on the CPU",
 				"Install your distribution's NVIDIA driver (on Ubuntu: sudo ubuntu-drivers install), then reboot.")
 		}

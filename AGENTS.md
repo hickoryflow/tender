@@ -13,6 +13,7 @@ Tender is the Go node client for Roundhouse. Start at `docs/README.md`; `docs/pl
 | `internal/mockroundhouse`, `cmd/mock-roundhouse` | The mock Roundhouse that tests run against |
 | `internal/proxy` | Inference proxy: token check, streaming pass-through, queue depth, `no-store` |
 | `internal/runtime` | The `Adapter` interface; one subpackage per runtime (`llamacpp`, `vllm`, `mlx`) |
+| `internal/nvidia` | The one NVIDIA GPU check and `nvidia-smi` lookup, including WSL's `/dev/dxg` and `/usr/lib/wsl/lib` |
 | `internal/download` | Resumable, checksum-verified downloads from the model cache |
 | `internal/placement` | The reconcile loop |
 | `internal/node` | The running node: heartbeat loop, proxy, placement loop and the local status and control sockets |

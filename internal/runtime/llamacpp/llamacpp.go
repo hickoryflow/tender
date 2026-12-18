@@ -18,6 +18,7 @@ import (
 
 	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/download"
+	"github.com/hickoryflow/tender/internal/nvidia"
 	rt "github.com/hickoryflow/tender/internal/runtime"
 	"github.com/hickoryflow/tender/internal/runtime/supervise"
 )
@@ -178,7 +179,7 @@ func (a *Adapter) spec(model, version string, args []string) (supervise.Spec, er
 	return supervise.Spec{
 		Path:    filepath.Join(inst.Dir, "llama-server"),
 		Args:    args,
-		Env:     serverEnv(),
+		Env:     nvidia.Env(serverEnv()),
 		Dir:     inst.Dir,
 		LogFile: base + ".log",
 		PIDFile: base + ".pid",

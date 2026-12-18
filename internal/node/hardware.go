@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/hickoryflow/tender/internal/contract"
+	"github.com/hickoryflow/tender/internal/nvidia"
 	"github.com/hickoryflow/tender/internal/service"
 )
 
@@ -22,13 +23,8 @@ func ReadHardware(modelDir string) contract.Hardware {
 	switch {
 	case goruntime.GOOS == "darwin" && goruntime.GOARCH == "arm64":
 		hw.Accelerator = "apple"
-	case fileExists("/proc/driver/nvidia/version"):
+	case nvidia.Present():
 		hw.Accelerator = "nvidia"
-	case goruntime.GOOS == "linux":
-		// WSL has no /proc/driver/nvidia; nvidia-smi still sees the GPU.
-		if total, _ := NvidiaMemory(); total > 0 {
-			hw.Accelerator = "nvidia"
-		}
 	}
 	if goruntime.GOOS == "linux" {
 		hw.WSL = service.IsWSL()
@@ -52,7 +48,11 @@ func ReadHardware(modelDir string) contract.Hardware {
 // system memory, such as the DGX Spark's, report no memory of their own
 // ("[N/A]") and count as zero, since their memory is already system RAM.
 func NvidiaMemory() (total, free int64) {
-	out, err := exec.Command("nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits").Output()
+	smi := nvidia.SMI()
+	if smi == "" {
+		return 0, 0
+	}
+	out, err := exec.Command(smi, "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits").Output()
 	if err != nil {
 		return 0, 0
 	}
@@ -74,7 +74,11 @@ func NvidiaMemory() (total, free int64) {
 // nvidiaUtilization averages utilization.gpu over the GPUs nvidia-smi lists,
 // or returns nil when nvidia-smi is missing or reports none.
 func nvidiaUtilization() *int {
-	out, err := exec.Command("nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits").Output()
+	smi := nvidia.SMI()
+	if smi == "" {
+		return nil
+	}
+	out, err := exec.Command(smi, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits").Output()
 	if err != nil {
 		return nil
 	}
@@ -146,9 +150,4 @@ func darwinMemory() (total, free int64) {
 		}
 	}
 	return total, pages * page >> 20
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/hickoryflow/tender/internal/doctor"
 	"github.com/hickoryflow/tender/internal/identity"
 	"github.com/hickoryflow/tender/internal/node"
+	"github.com/hickoryflow/tender/internal/nvidia"
 	"github.com/hickoryflow/tender/internal/runtime"
 	"github.com/hickoryflow/tender/internal/runtime/llamacpp"
 	"github.com/hickoryflow/tender/internal/runtime/mlx"
@@ -119,7 +120,7 @@ func loadAll() (config.Config, *state.State, error) {
 }
 
 // adapters is the set of runtimes this machine can run: llama.cpp everywhere,
-// vLLM on Linux with the NVIDIA driver loaded, MLX on Apple silicon. The
+// vLLM on Linux and WSL with a working NVIDIA GPU, MLX on Apple silicon. The
 // placement loop picks one per model from the placement's runtime. rewrite is
 // the proxy's body rewrite, set when MLX is among them.
 type adapters struct {
@@ -137,7 +138,7 @@ func newAdapters(cfg config.Config, onEvent func(string, supervise.Event)) adapt
 		m := mlx.New(mlx.Config{RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent})
 		ads.list = append(ads.list, m)
 		ads.rewrite = m.RewriteRequest
-	case goruntime.GOOS == "linux" && fileExists("/proc/driver/nvidia/version"):
+	case goruntime.GOOS == "linux" && nvidia.Present():
 		ads.list = append(ads.list, vllm.New(vllm.Config{RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent}))
 	}
 	return ads
@@ -148,11 +149,6 @@ func (a adapters) detach() {
 	for _, ad := range a.list {
 		ad.(interface{ Detach() }).Detach()
 	}
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 func join(args []string) error {

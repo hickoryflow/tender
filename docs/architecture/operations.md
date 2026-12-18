@@ -37,7 +37,7 @@ The service uses systemd on Linux and WSL and launchd on macOS, restarts on fail
 | --- | --- | --- |
 | System | Not Linux x86_64/arm64, WSL 2 or macOS arm64; WSL 1 | |
 | Service manager | No systemd as PID 1 (on WSL: not enabled in `/etc/wsl.conf`) | |
-| GPU | NVIDIA driver loaded but `nvidia-smi` missing or failing (WSL: `/dev/dxg` and `/usr/lib/wsl/lib/nvidia-smi`) | NVIDIA GPU on the PCI bus with no driver loaded; WSL GPU without the Windows NVIDIA driver |
+| GPU | NVIDIA driver loaded (`/proc/driver/nvidia`, or `/dev/dxg` on WSL) but `nvidia-smi`, found as in [NVIDIA detection](overview.md#runtime-adapters), missing or failing | NVIDIA GPU on the PCI bus with no driver loaded; WSL GPU without the Windows NVIDIA driver |
 | Memory | | Under 7 GB |
 | Disk | Free space plus existing model files under 5 GB | That total is below `disk_limit_gb` |
 | Proxy | `listen` is loopback; proxy URL is loopback while Roundhouse is not; port differs from `listen`; before joining, the port is taken | `listen` is one address that the proxy URL does not resolve to |
