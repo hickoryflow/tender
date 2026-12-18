@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.5.0
+  version: 1.6.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -202,7 +202,7 @@ components:
       required: [tender_version, hardware, runtimes, models_on_disk, models_loaded, queue_depth, placement_version]
       additionalProperties: false
       properties:
-        tender_version: {type: string}
+        tender_version: {type: string, description: "The running Tender version. A build that carries the development release key ends in +dev and must never run on a real node"}
         hardware:
           type: object
           required: [os, accelerator, memory_total_mb, memory_free_mb]
@@ -213,7 +213,7 @@ components:
             accelerator: {type: string, enum: [cpu, nvidia, apple]}
             memory_total_mb: {type: integer, minimum: 0}
             memory_free_mb: {type: integer, minimum: 0}
-            arch: {type: string, enum: [amd64, arm64], description: "CPU architecture, as Go's GOARCH. Tender 1.4.0 and later always send it; older nodes leave it out"}
+            arch: {type: string, enum: [amd64, arm64], description: "CPU architecture, as Go's GOARCH. Nodes on contract 1.4.0 and later always send it; older nodes leave it out"}
             disk_free_mb: {type: integer, minimum: 0}
             gpu_utilization_percent: {type: integer, minimum: 0, maximum: 100, description: "NVIDIA GPU busy percent, averaged over all GPUs, from any process on the machine. Only on NVIDIA nodes"}
             gpu_memory_total_mb: {type: integer, minimum: 0, description: "NVIDIA GPU memory summed over all GPUs. Only on nodes with dedicated NVIDIA GPU memory; unified-memory nodes (Apple silicon, DGX Spark) leave it out and memory_total_mb applies. A model that fits the sum may still not fit one GPU, so the node's own fit check can reject it"}
@@ -261,7 +261,7 @@ components:
           properties:
             source: {type: string, format: uri}
             sha256: {type: string}
-            signature: {type: string, description: "Ed25519 release-key signature over the binary, base64"}
+            signature: {type: string, description: "Ed25519 release-key signature, base64, over \"tender \" + tender_version_wanted + \"\\n\" + sha256 (lowercase hex) + \"\\n\". Tender refuses a version older than the one it runs"}
     Placement:
       type: object
       required: [version, models]
@@ -281,7 +281,7 @@ components:
         runtime: {$ref: '#/components/schemas/RuntimeName'}
         runtime_version: {type: string}
         runtime_source: {type: string, format: uri, description: "Signed cache link to the runtime package, when the node must install it"}
-        runtime_sha256: {type: string, description: "Hex SHA-256 of the package at runtime_source. Required with runtime_source; Tender refuses a package that does not match"}
+        runtime_sha256: {type: string, description: "Hex SHA-256 of the package at runtime_source. Required with runtime_source. It must equal the hash this Tender build pins for runtime_version on this machine; Tender refuses any other package"}
         source: {type: string, format: uri, description: Short-lived signed link into Roundhouse's model cache}
         sha256: {type: string}
         size_mb: {type: integer, minimum: 0}
@@ -302,13 +302,13 @@ components:
         bytes_done: {type: integer, minimum: 0}
         bytes_total: {type: integer, minimum: 0}
         tokens_per_second: {type: number, minimum: 0}
-        detail: {type: string, description: "Human-readable reason, shown in the admin console"}
+        detail: {type: string, maxLength: 2000, description: "Human-readable reason, shown in the admin console. Tender cuts longer text to 2000 characters"}
         tender_version: {type: string, description: "On a failed Tender update: the version the update was to"}
         update_result:
           type: string
           enum: [rolled_back, rejected, retrying]
           description: |
-            On a failed Tender update. rolled_back: the new binary was installed and rolled back; final, and the node refuses that version. rejected: its checksum or signature did not match, or this build has no release key; final, and the node refuses that version. retrying: a transient failure such as the download; the node tries again in 10 minutes while the update is still wanted.
+            On a failed Tender update. rolled_back: the new binary was installed and rolled back; final, and the node refuses that version. rejected: its release signature did not match, or this build has no release key; final, and the node refuses that version. retrying: a transient failure, such as a failed download or a checksum mismatch; the node tries again in 10 minutes while the update is still wanted. While the heartbeat reply still offers a version that ended in a final result, the node sends that final result again, at most every 10 minutes; Roundhouse applies it to the pending request for that version once and ignores repeats.
     RuntimeName:
       type: string
       enum: [llamacpp, vllm, mlx]
