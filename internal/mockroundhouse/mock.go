@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/identity"
@@ -142,8 +143,10 @@ func (s *Server) SetPlacement(nodeID string, models []contract.PlacedModel) (con
 // SetTenderUpdate asks a node to run another Tender version: later heartbeat
 // replies carry tender_version_wanted and a tender_update link to binary,
 // which the mock serves from its cache. signature is the base64 release-key
-// signature, made offline as Roundhouse cannot sign releases. An empty
-// version clears the request.
+// signature, made offline as Roundhouse cannot sign releases. As in
+// Roundhouse, the offer stands until the node reports that version in a
+// heartbeat or sends a rolled_back or rejected result for it; a retrying
+// result keeps it open. An empty version clears the request.
 func (s *Server) SetTenderUpdate(nodeID, version string, binary []byte, signature string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -347,6 +350,9 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request, id string, bo
 	s.mu.Lock()
 	n := s.nodes[id]
 	n.heartbeats = append(n.heartbeats, hb)
+	if n.update != nil && n.update.version == hb.TenderVersion {
+		n.update = nil // done
+	}
 	reply := contract.HeartbeatReply{PlacementVersion: n.placement.Version}
 	if u := n.update; u != nil {
 		scheme := "http"
@@ -371,18 +377,36 @@ func (s *Server) getPlacement(w http.ResponseWriter, r *http.Request, id string,
 	writeJSON(w, http.StatusOK, p)
 }
 
+// MaxDetail is the longest event detail Roundhouse accepts, in characters.
+const MaxDetail = 2000
+
 func (s *Server) postEvents(w http.ResponseWriter, r *http.Request, id string, body []byte) {
-	if !s.validate(w, SchemaEventBatch, body) {
-		return
-	}
 	var batch contract.EventBatch
 	if err := json.Unmarshal(body, &batch); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Roundhouse refuses the whole batch with 422 when any detail is too long.
+	// This comes before the schema check, which would answer 400.
+	for _, e := range batch.Events {
+		if utf8.RuneCountInString(e.Detail) > MaxDetail {
+			writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("detail is longer than %d characters", MaxDetail))
+			return
+		}
+	}
+	if !s.validate(w, SchemaEventBatch, body) {
+		return
+	}
 	s.mu.Lock()
 	n := s.nodes[id]
 	n.events = append(n.events, batch.Events...)
+	for _, e := range batch.Events {
+		// A final result closes the offer of that version; any other is ignored.
+		final := e.UpdateResult == contract.UpdateRolledBack || e.UpdateResult == contract.UpdateRejected
+		if e.Type == contract.EventFailed && final && n.update != nil && n.update.version == e.TenderVersion {
+			n.update = nil
+		}
+	}
 	s.mu.Unlock()
 	w.WriteHeader(http.StatusAccepted)
 }

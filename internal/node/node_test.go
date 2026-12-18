@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -240,11 +241,19 @@ func TestCrashOutageAndUpdate(t *testing.T) {
 		Model: "alpha", Runtime: contract.LlamaCpp, RuntimeVersion: "b1",
 		Source: "https://cache.example/alpha", SHA256: strings.Repeat("ab", 32), SizeMB: 10, Context: 4096, MemoryMB: 1000,
 	}
-	if _, err := mock.SetPlacement(nodeID, []contract.PlacedModel{alpha}); err != nil {
+	p1, err := mock.SetPlacement(nodeID, []contract.PlacedModel{alpha})
+	if err != nil {
 		t.Fatal(err)
 	}
 	serving := func() bool { code, _ := infer(t, mock, nodeID, proxyURL, "alpha"); return code == http.StatusOK }
 	waitFor(t, "alpha serving", serving)
+	// Its placement_applied must arrive before the outage, or it lands among
+	// the events the outage holds back.
+	waitFor(t, "placement_applied for alpha", func() bool {
+		return slices.ContainsFunc(mock.Events(nodeID), func(e contract.Event) bool {
+			return e.Type == contract.EventPlacementApplied && e.PlacementVersion == p1.Version
+		})
+	})
 	state := func() contract.ModelState { return n.Status().Models[0].State }
 
 	// A crash during an outage: no requests until the runtime is back.
@@ -317,6 +326,82 @@ func TestCrashOutageAndUpdate(t *testing.T) {
 	}
 	if !fake.Loaded("alpha") {
 		t.Fatal("the update unloaded alpha; the new Tender should adopt it")
+	}
+}
+
+// TestLostUpdateResultIsSentAgain: the rolled_back result of an update is
+// lost, here refused by Roundhouse and then the node restarts. Roundhouse keeps
+// offering the version until it hears a final result, holding back updates on
+// every other node, so the node sends the result again while the offer stands.
+func TestLostUpdateResultIsSentAgain(t *testing.T) {
+	c, err := mockroundhouse.LoadContract("../../api/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock, err := mockroundhouse.New(mockroundhouse.Options{Contract: c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refuse atomic.Bool
+	var refused atomic.Int32
+	rh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if refuse.Load() && strings.HasSuffix(r.URL.Path, "/events") {
+			refused.Add(1)
+			http.Error(w, `{"message":"refused"}`, http.StatusUnprocessableEntity)
+			return
+		}
+		mock.ServeHTTP(w, r)
+	}))
+	defer rh.Close()
+	id, _ := identity.Generate()
+	client := control.New(rh.URL, id, "")
+	enr, err := client.Enroll(context.Background(), mock.IssueJoinToken(), "test-node", "0.0.0-test", "http://127.0.0.1:8740")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID := enr.NodeID
+	dir := t.TempDir()
+	st := &state.State{NodeID: nodeID, RoundhousePublicKey: enr.RoundhousePublicKey}
+
+	// 0.0.3-test was installed and rolled back, and Roundhouse still offers it.
+	data, _ := json.Marshal(update.Marker{State: update.RolledBack, From: "0.0.0-test", To: "0.0.3-test", Reason: "no healthy heartbeat"})
+	if err := os.WriteFile(update.MarkerPath(dir), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.SetTenderUpdate(nodeID, "0.0.3-test", []byte("bad tender"), "c2ln"); err != nil {
+		t.Fatal(err)
+	}
+	upd := &update.Updater{Binary: filepath.Join(dir, "tender"), Dir: dir, Version: "0.0.0-test",
+		Unwatch: func() error { return nil }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	fake := runtimetest.New(contract.LlamaCpp)
+	defer fake.Close()
+	rolledBack := func() int {
+		n := 0
+		for _, e := range mock.Events(nodeID) {
+			if e.Type == contract.EventFailed && e.TenderVersion == "0.0.3-test" && e.UpdateResult == contract.UpdateRolledBack {
+				n++
+			}
+		}
+		return n
+	}
+
+	refuse.Store(true)
+	stop, _, _ := startNode(t, client, st, filepath.Join(dir, "state.json"), fake, upd)
+	waitFor(t, "Roundhouse to refuse the events", func() bool { return refused.Load() > 0 })
+	stop()
+	refuse.Store(false)
+
+	stop, _, _ = startNode(t, client, st, filepath.Join(dir, "state.json"), fake, upd)
+	defer stop()
+	waitFor(t, "the rolled_back result to arrive", func() bool { return rolledBack() > 0 })
+	reply, err := client.Heartbeat(context.Background(), contract.Heartbeat{TenderVersion: "0.0.0-test", Hardware: contract.Hardware{OS: "linux", Accelerator: "cpu"},
+		Runtimes: []contract.RuntimeStatus{}, ModelsOnDisk: []string{}, ModelsLoaded: []contract.LoadedModel{}})
+	if err != nil || reply.TenderVersionWanted != "" {
+		t.Fatalf("heartbeat reply after the result = %+v, %v; want the offer closed", reply, err)
+	}
+	time.Sleep(300 * time.Millisecond) // several heartbeats
+	if n := rolledBack(); n != 1 {
+		t.Fatalf("rolled_back sent %d times, want once", n)
 	}
 }
 

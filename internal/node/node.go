@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/control"
@@ -36,8 +37,12 @@ const DefaultInterval = 10 * time.Second
 // maxQueuedEvents bounds the events kept while Roundhouse is unreachable.
 const maxQueuedEvents = 1000
 
-// updateRetry is how long the node waits before it tries a failed update again.
+// updateRetry is how long the node waits before it tries a failed update
+// again, or sends the final result of a refused one again.
 const updateRetry = 10 * time.Minute
+
+// maxDetail is the longest event detail Roundhouse accepts, in characters.
+const maxDetail = 2000
 
 // ErrUpdated is what Run returns after it installed a new Tender binary. The
 // caller exits non-zero so the service manager starts the new binary.
@@ -90,9 +95,9 @@ type Node struct {
 	kick   chan struct{}
 	done   chan struct{} // closed after an update is installed, to end Run
 
-	upMu       sync.Mutex
-	updating   bool
-	upFailedAt map[string]time.Time
+	upMu     sync.Mutex
+	updating bool
+	upLastAt map[string]time.Time // when each version last failed or had its final result sent
 
 	evMu   sync.Mutex
 	events []contract.Event
@@ -123,12 +128,12 @@ func New(cfg Config) *Node {
 		cfg.Logger = slog.Default()
 	}
 	n := &Node{
-		cfg:        cfg,
-		log:        cfg.Logger,
-		wanted:     make(chan int64, 1),
-		kick:       make(chan struct{}, 1),
-		done:       make(chan struct{}),
-		upFailedAt: map[string]time.Time{},
+		cfg:      cfg,
+		log:      cfg.Logger,
+		wanted:   make(chan int64, 1),
+		kick:     make(chan struct{}, 1),
+		done:     make(chan struct{}),
+		upLastAt: map[string]time.Time{},
 	}
 	n.loop = placement.New(placement.Config{
 		Adapters: cfg.Adapters,
@@ -179,9 +184,7 @@ func (n *Node) ModelFailed(model, detail string)  { n.loop.ModelFailed(model, de
 // running; the caller detaches them for the next Tender.
 func (n *Node) Run(ctx context.Context) error {
 	if n.cfg.Updater != nil {
-		for _, e := range n.cfg.Updater.Resume() {
-			n.report(e)
-		}
+		n.cfg.Updater.Resume()
 	}
 	ln := n.cfg.ProxyListener
 	if ln == nil {
@@ -346,16 +349,24 @@ func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 }
 
 // maybeUpdate starts an update in the background when the reply wants
-// another Tender version that this node has not rolled back and has not just
-// failed to fetch.
+// another Tender version that this node has not refused and has not just
+// failed to fetch. While the reply still offers a version this node rolled
+// back or rejected, Roundhouse has not heard the final result, which may have
+// been lost with the in-memory event queue, so it sends that again.
 func (n *Node) maybeUpdate(ctx context.Context, wg *sync.WaitGroup, reply contract.HeartbeatReply) {
 	v, upd := reply.TenderVersionWanted, reply.TenderUpdate
-	if v == "" || v == n.cfg.TenderVersion || upd == nil || n.cfg.Updater.Blocked(v) {
+	if v == "" || v == n.cfg.TenderVersion || upd == nil {
 		return
 	}
 	n.upMu.Lock()
 	defer n.upMu.Unlock()
-	if n.updating || time.Since(n.upFailedAt[v]) < updateRetry {
+	if n.updating || time.Since(n.upLastAt[v]) < updateRetry {
+		return
+	}
+	if e, ok := n.cfg.Updater.Blocked(v); ok {
+		n.upLastAt[v] = time.Now()
+		n.log.Warn("node: Roundhouse still offers a refused update; reporting why", "version", v, "result", e.UpdateResult)
+		n.report(e)
 		return
 	}
 	n.updating = true
@@ -366,17 +377,17 @@ func (n *Node) maybeUpdate(ctx context.Context, wg *sync.WaitGroup, reply contra
 		n.upMu.Lock()
 		n.updating = false
 		if err != nil {
-			n.upFailedAt[v] = time.Now()
+			n.upLastAt[v] = time.Now()
 		}
 		n.upMu.Unlock()
 		if err != nil && ctx.Err() == nil {
 			n.log.Error("node: update failed; keeping this version", "version", v, "error", err)
-			result := contract.UpdateRetrying
-			if errors.Is(err, update.ErrRejected) {
-				result = contract.UpdateRejected
+			e, final := n.cfg.Updater.Blocked(v)
+			if !final {
+				e = contract.Event{Type: contract.EventFailed, At: time.Now().UTC(), Detail: fmt.Sprintf("Tender update to %s: %v", v, err),
+					TenderVersion: v, UpdateResult: contract.UpdateRetrying}
 			}
-			n.report(contract.Event{Type: contract.EventFailed, At: time.Now().UTC(), Detail: fmt.Sprintf("Tender update to %s: %v", v, err),
-				TenderVersion: v, UpdateResult: result})
+			n.report(e)
 		}
 	}()
 }
@@ -434,10 +445,14 @@ func (n *Node) flushEvents() {
 	}
 }
 
-// report queues an event for Roundhouse. It never blocks. When the queue is
-// full, as in a long Roundhouse outage, it drops download progress first,
-// then the oldest event.
+// report queues an event for Roundhouse. It never blocks. It cuts a detail
+// longer than Roundhouse accepts, which would get the whole batch refused.
+// When the queue is full, as in a long Roundhouse outage, it drops download
+// progress first, then the oldest event.
 func (n *Node) report(e contract.Event) {
+	if utf8.RuneCountInString(e.Detail) > maxDetail {
+		e.Detail = string([]rune(e.Detail)[:maxDetail-1]) + "…"
+	}
 	n.evMu.Lock()
 	n.events = append(n.events, e)
 	if len(n.events) > maxQueuedEvents {

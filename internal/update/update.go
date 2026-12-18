@@ -17,13 +17,14 @@
 //     accepts, which ends the probation and removes the watchdog service.
 //  4. If the probation is still open after Deadline, Watchdog moves the
 //     previous binary back and restarts the service. The previous binary then
-//     reports the rollback and refuses that version until Roundhouse wants
-//     another one.
+//     refuses that version, and Blocked gives the event that reports it.
 //
 // The watchdog is a service of its own, started by systemd or launchd at boot
 // until the probation ends, so it rolls back a new binary that crashes before
-// any of its code runs, even across a reboot. Its deadline is fixed at
-// install, so after a late reboot it rolls back at once.
+// any of its code runs, even across a reboot. It times the probation from its
+// own start on the monotonic clock, so a sleep or a wall-clock jump does not
+// roll back a good release, and after a reboot the new binary gets a full
+// probation again.
 package update
 
 import (
@@ -60,20 +61,20 @@ const (
 	Rejected   = "rejected"    // the download failed verification; never installed
 )
 
-// ErrRejected wraps a Fetch failure that retrying cannot fix: a checksum or
-// signature mismatch, or a build with no release key.
+// ErrRejected wraps a Fetch failure that retrying cannot fix: a signature
+// mismatch or a build with no release key. A checksum mismatch is not one,
+// since a captive portal or a damaged download causes it.
 var ErrRejected = errors.New("update rejected")
 
 // Marker is the update.json file in the state directory.
 type Marker struct {
-	State    string    `json:"state"`
-	From     string    `json:"from"` // version that started the update
-	To       string    `json:"to"`   // version installed
-	Binary   string    `json:"binary"`
-	Previous string    `json:"previous"`
-	Deadline time.Time `json:"deadline"`
-	Reason   string    `json:"reason,omitempty"`
-	Reported bool      `json:"reported,omitempty"`
+	State     string        `json:"state"`
+	From      string        `json:"from"` // version that started the update
+	To        string        `json:"to"`   // version installed
+	Binary    string        `json:"binary"`
+	Previous  string        `json:"previous"`
+	Probation time.Duration `json:"probation"` // how long the watchdog waits from its start
+	Reason    string        `json:"reason,omitempty"`
 }
 
 // Verify checks sig, a base64 Ed25519 signature over data, against key.
@@ -121,47 +122,50 @@ func (u *Updater) log() *slog.Logger {
 }
 
 // Resume runs once at start. Outside a probation it removes a leftover
-// watchdog service. On the previous binary after a rollback it returns the
-// event that reports it, once.
-func (u *Updater) Resume() []contract.Event {
+// watchdog service, and on the previous binary after a rollback it records the
+// rollback if the watchdog stopped before it could.
+func (u *Updater) Resume() {
 	m, err := ReadMarker(u.Dir)
 	if err != nil {
 		u.unwatch()
-		return nil
+		return
 	}
 	// The binary that started the update is told apart by version, since a
 	// release may report a version other than the one Roundhouse named.
 	if m.State == Pending && m.From != u.Version {
-		return nil // on probation; the watchdog service is running
+		return // on probation; the watchdog service is running
 	}
 	u.unwatch()
 	if m.State == Pending {
 		// The previous binary is running again while the update is open: the
 		// rollback put it back but stopped before it updated the marker.
 		m.State, m.Reason = RolledBack, "the previous version is running again"
+		if err := writeMarker(u.Dir, m); err != nil {
+			u.log().Error("update: saving the update marker", "error", err)
+		}
 	}
-	if m.State != RolledBack || m.Reported {
-		return nil
+	if m.State == RolledBack {
+		u.log().Warn("update: rolled back", "from", m.To, "to", u.Version, "reason", m.Reason)
 	}
-	m.Reported = true
-	if err := writeMarker(u.Dir, m); err != nil {
-		u.log().Error("update: saving the update marker", "error", err)
-	}
-	u.log().Warn("update: rolled back", "from", m.To, "to", u.Version, "reason", m.Reason)
-	return []contract.Event{{
-		Type:          contract.EventFailed,
-		At:            time.Now().UTC(),
-		Detail:        fmt.Sprintf("Tender update to %s was rolled back to %s: %s", m.To, u.Version, m.Reason),
-		TenderVersion: m.To,
-		UpdateResult:  contract.UpdateRolledBack,
-	}}
 }
 
 // Blocked reports whether version was rolled back or rejected on this node,
-// so it is not tried again until Roundhouse wants another version.
-func (u *Updater) Blocked(version string) bool {
+// so it is not tried again until Roundhouse wants another version. When it
+// was, it also returns the failed event that reports that final result, which
+// the caller sends again while Roundhouse still offers the version, since
+// Roundhouse keeps the update open until the event arrives.
+func (u *Updater) Blocked(version string) (contract.Event, bool) {
 	m, err := ReadMarker(u.Dir)
-	return err == nil && (m.State == RolledBack || m.State == Rejected) && m.To == version
+	if err != nil || m.To != version || (m.State != RolledBack && m.State != Rejected) {
+		return contract.Event{}, false
+	}
+	e := contract.Event{Type: contract.EventFailed, At: time.Now().UTC(), TenderVersion: version, UpdateResult: contract.UpdateRejected,
+		Detail: fmt.Sprintf("Tender update to %s was rejected: %s", version, m.Reason)}
+	if m.State == RolledBack {
+		e.UpdateResult = contract.UpdateRolledBack
+		e.Detail = fmt.Sprintf("Tender update to %s was rolled back to %s: %s", version, u.Version, m.Reason)
+	}
+	return e, true
 }
 
 // reject records that version failed verification, so Blocked refuses it
@@ -185,9 +189,6 @@ func (u *Updater) Fetch(ctx context.Context, version string, upd contract.Tender
 	}
 	path := filepath.Join(u.Dir, "updates", name)
 	if err := download.Fetch(ctx, u.HTTP, upd.Source, path, upd.SHA256, nil); err != nil {
-		if errors.Is(err, download.ErrChecksum) {
-			return "", u.reject(version, err)
-		}
 		return "", err
 	}
 	data, err := os.ReadFile(path)
@@ -217,7 +218,7 @@ func (u *Updater) Install(path, version string) error {
 	if probation <= 0 {
 		probation = Deadline
 	}
-	m := Marker{State: Pending, From: u.Version, To: version, Binary: u.Binary, Previous: previous, Deadline: time.Now().Add(probation).UTC()}
+	m := Marker{State: Pending, From: u.Version, To: version, Binary: u.Binary, Previous: previous, Probation: probation}
 	if err := writeMarker(u.Dir, m); err != nil {
 		return err
 	}
@@ -267,9 +268,10 @@ func (u *Updater) unwatch() {
 	}
 }
 
-// Watchdog waits out the probation in the state directory dir. When the new
-// binary has not called Healthy by the deadline, it moves the previous binary
-// back, records the rollback and calls restart, which restarts the service.
+// Watchdog waits out the probation in the state directory dir, timed from its
+// own start. When the new binary has not called Healthy by then, it moves the
+// previous binary back, records the rollback and calls restart, which
+// restarts the service.
 // Only one watchdog runs at a time; another returns nil at once.
 func Watchdog(dir string, restart func() error, logger *slog.Logger) error {
 	lock, err := os.OpenFile(filepath.Join(dir, "update.lock"), os.O_CREATE|os.O_RDWR, 0o600)
@@ -280,18 +282,22 @@ func Watchdog(dir string, restart func() error, logger *slog.Logger) error {
 	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		return nil
 	}
+	start := time.Now() // time.Since reads the monotonic clock, which ignores wall-clock jumps
 	for {
 		m, err := ReadMarker(dir)
 		if err != nil || m.State != Pending {
 			logger.Info("update watchdog: probation ended")
 			return nil
 		}
-		if time.Now().After(m.Deadline) {
+		if m.Probation <= 0 {
+			m.Probation = Deadline
+		}
+		if time.Since(start) >= m.Probation {
 			logger.Warn("update watchdog: no healthy heartbeat; rolling back", "from", m.To, "to", m.From)
 			if err := copyFile(m.Previous, m.Binary); err != nil {
 				return fmt.Errorf("update watchdog: restoring %s: %w", m.Binary, err)
 			}
-			m.State, m.Reason = RolledBack, "no healthy heartbeat before the deadline"
+			m.State, m.Reason = RolledBack, fmt.Sprintf("no healthy heartbeat within %v", m.Probation)
 			if err := writeMarker(dir, m); err != nil {
 				return err
 			}

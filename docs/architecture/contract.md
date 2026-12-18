@@ -1,6 +1,6 @@
 # Contract with Roundhouse
 
-[`api/openapi.yaml`](../../api/openapi.yaml) defines the whole interface and is the source of truth. Roundhouse keeps an identical copy, so any change goes to both projects together. The Go types in `internal/contract` mirror it, and the mock Roundhouse checks every request against it in tests.
+[`api/openapi.yaml`](../../api/openapi.yaml) defines the whole interface and is the source of truth. Roundhouse keeps an identical copy, so any change goes to both projects together. The Go types in `internal/contract` mirror it, and the mock Roundhouse checks every request against it in tests. The mock also copies two Roundhouse behaviors the schema can't express: it refuses a whole event batch with 422 when any `detail` is over 2000 characters, and it offers a Tender update until the node reports that version or sends a `rolled_back` or `rejected` result for it (`retrying` keeps it open).
 
 ## Calls
 
