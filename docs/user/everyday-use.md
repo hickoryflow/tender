@@ -23,6 +23,12 @@ Under each warn or FAIL line is a **Fix:** line that says what to do. Tender nev
 
 `tender join` runs the same checks before it connects. If one fails, it stops and your join code stays unused, so you can fix the problem and paste the same line again.
 
+## If your admin removed the computer
+
+If your admin removed the computer in Roundhouse, it stops getting work, and `sudo tender doctor` says Roundhouse no longer accepts it. To bring it back, ask your admin for a new **Add a machine** line and paste it. Tender sees that the old connection is gone and joins the computer again as a new machine. Models it already downloaded stay on the disk.
+
+Pasting the line on a computer that is still connected only updates Tender. It keeps the computer as it is and doesn't use up the join code.
+
 ## Good to know
 
 - **Your conversations stay private.** Tender never saves what people ask the models or what the models answer.

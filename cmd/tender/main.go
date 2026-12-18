@@ -151,31 +151,23 @@ func (a adapters) detach() {
 	}
 }
 
+// joinCodeEnv carries the join code when it is not an argument. install.sh
+// uses it so the code stays out of the process list during the doctor check.
+const joinCodeEnv = "TENDER_JOIN_CODE"
+
 func join(args []string) error {
 	fs := flag.NewFlagSet("join", flag.ContinueOnError)
 	proxyURL := fs.String("proxy-url", "", "address Roundhouse uses to reach this node's proxy, such as http://node.tailnet:8740")
+	check := fs.Bool("check", false, "only check that this machine would not refuse to join this Roundhouse, then exit (install.sh runs it before it replaces the binary)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 2 {
-		return errors.New("usage: tender join [--proxy-url URL] <roundhouse-url> <token>")
-	}
 	rhURL, token := fs.Arg(0), fs.Arg(1)
-
-	// Check everything that can fail before spending the one-time token. On
-	// WSL, set up WSL and Windows first: turning on systemd there needs a
-	// WSL restart, after which the same join line works.
-	if service.IsWSL() {
-		if os.Geteuid() != 0 {
-			return service.ErrNotRoot
-		}
-		if err := wslsetup.Prepare(os.Stdout); err != nil {
-			return err
-		}
+	if token == "" {
+		token = os.Getenv(joinCodeEnv)
 	}
-	mgr, err := service.New()
-	if err != nil {
-		return err
+	if fs.NArg() < 1 || fs.NArg() > 2 || (token == "" && !*check) {
+		return errors.New("usage: tender join [--proxy-url URL] <roundhouse-url> <token>, or the token in " + joinCodeEnv)
 	}
 	if os.Geteuid() != 0 {
 		return service.ErrNotRoot
@@ -189,7 +181,44 @@ func join(args []string) error {
 		if strings.TrimSuffix(cfg.RoundhouseURL, "/") != strings.TrimSuffix(rhURL, "/") {
 			return fmt.Errorf("this node already joined %s as %s; run tender leave first", cfg.RoundhouseURL, st.NodeID)
 		}
-		return reinstall(mgr, cfg, cfgPath, st.NodeID)
+		if m, err := update.ReadMarker(filepath.Dir(cfg.StateFile)); err == nil && m.State == update.Pending {
+			return errors.New("a Tender update is on probation; wait five minutes, then run this again")
+		}
+	}
+	if *check {
+		return nil
+	}
+
+	// Check everything that can fail before spending the one-time token. On
+	// WSL, set up WSL and Windows first: turning on systemd there needs a
+	// WSL restart, after which the same join line works.
+	if service.IsWSL() {
+		if err := wslsetup.Prepare(os.Stdout); err != nil {
+			return err
+		}
+	}
+	mgr, err := service.New()
+	if err != nil {
+		return err
+	}
+	if st.NodeID != "" {
+		revoked, err := keyRevoked(cfg, st.NodeID)
+		if err != nil {
+			return err
+		}
+		if !revoked {
+			return reinstall(mgr, cfg, cfgPath, st, *proxyURL)
+		}
+		// Roundhouse removed the node, so its key is useless: join afresh
+		// with this code. The old service holds the proxy port the doctor
+		// check needs; the new one adopts any runtimes still running.
+		fmt.Printf("Roundhouse no longer accepts node %s, so this joins again as a new node.\n", st.NodeID)
+		if err := mgr.Stop(service.DefaultName); err != nil {
+			if s, serr := mgr.Status(service.DefaultName); serr != nil || s.Running {
+				return fmt.Errorf("stopping the service: %w", err)
+			}
+		}
+		st = &state.State{Version: state.FormatVersion}
 	}
 	cfg.RoundhouseURL = rhURL
 	if err := cfg.Validate(); err != nil {
@@ -234,6 +263,11 @@ func join(args []string) error {
 	if err := config.Save(cfgPath, cfg); err != nil {
 		return err
 	}
+	// An update marker left by a removed node must not refuse versions or
+	// report a rollback for this one.
+	if err := os.Remove(update.MarkerPath(filepath.Dir(cfg.StateFile))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	fmt.Printf("Joined as %s. Roundhouse reaches this node at %s.\n", resp.NodeID, *proxyURL)
 
 	spec := service.Spec{Name: service.DefaultName, Program: exe, Args: []string{"run"}, Env: map[string]string{config.EnvPath: cfgPath}}
@@ -247,21 +281,51 @@ func join(args []string) error {
 	return nil
 }
 
-// reinstall handles join on a node that already joined the same Roundhouse,
-// as when the install line runs again to replace the binary, such as a
-// dev-key build with a release-key one. It keeps the node's identity, points
-// the service at this binary and restarts it; runtimes keep running and the
-// new process adopts them. The join code stays unused.
-func reinstall(mgr service.Manager, cfg config.Config, cfgPath, nodeID string) error {
-	if m, err := update.ReadMarker(filepath.Dir(cfg.StateFile)); err == nil && m.State == update.Pending {
-		return errors.New("a Tender update is on probation; wait five minutes, then run this again")
+// keyRevoked makes one signed, read-only call and reports whether Roundhouse
+// refuses this node's key with a 401, as after an admin removed the node.
+func keyRevoked(cfg config.Config, nodeID string) (bool, error) {
+	id, err := identity.Load(cfg.KeyFile())
+	if err != nil {
+		return false, err
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err = control.New(cfg.RoundhouseURL, id, nodeID).Placement(ctx)
+	var se *control.StatusError
+	if errors.As(err, &se) && se.Status == http.StatusUnauthorized {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("checking node %s with Roundhouse: %w; the join code is still unused", nodeID, err)
+	}
+	return false, nil
+}
+
+// reinstall handles join on a node that already joined the same Roundhouse
+// and that Roundhouse still accepts, as when the install line runs again to
+// replace the binary, such as a dev-key build with a release-key one. It
+// keeps the node's identity, points the service at this binary and restarts
+// it; runtimes keep running and the new process adopts them. The join code
+// stays unused. A new proxyURL is stored for tender doctor, but Roundhouse
+// keeps the one sent at enrollment.
+func reinstall(mgr service.Manager, cfg config.Config, cfgPath string, st *state.State, proxyURL string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
+	}
+	if proxyURL != "" && proxyURL != st.ProxyURL {
+		old := st.ProxyURL
+		st.ProxyURL = proxyURL
+		if err := state.Save(cfg.StateFile, st); err != nil {
+			return err
+		}
+		if old == "" {
+			old = "the address sent when it joined"
+		}
+		fmt.Printf("Saved proxy URL %s. Roundhouse still reaches this node at %s; to change that, run tender leave and join again with a new code.\n", proxyURL, old)
 	}
 	spec := service.Spec{Name: service.DefaultName, Program: exe, Args: []string{"run"}, Env: map[string]string{config.EnvPath: cfgPath}}
 	if err := mgr.Install(spec); err != nil {
@@ -270,7 +334,7 @@ func reinstall(mgr service.Manager, cfg config.Config, cfgPath, nodeID string) e
 	if err := mgr.Restart(service.DefaultName); err != nil {
 		return fmt.Errorf("restarting the service: %w", err)
 	}
-	fmt.Printf("Already joined as %s, so this kept the node and restarted it on Tender %s. The join code is still unused.\n", nodeID, version)
+	fmt.Printf("Already joined as %s, so this kept the node and restarted it on Tender %s. The join code is still unused.\n", st.NodeID, version)
 	return nil
 }
 

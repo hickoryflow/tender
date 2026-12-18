@@ -351,7 +351,7 @@ func roundhouse(cfg config.Config, st *state.State, stErr error) Check {
 	switch {
 	case errors.As(err, &se) && se.Status == 401:
 		return fail(name, "Roundhouse at "+rh+" no longer accepts this node; it may have been removed there",
-			"Run sudo tender leave --local-only, then join again with a new code from Roundhouse.")
+			"Get a new join code from Roundhouse and paste the install line again; it joins this machine as a new node.")
 	case errors.As(err, &se):
 		return fail(name, fmt.Sprintf("Roundhouse at %s answered with an error: %v", rh, err), "Try again later, and if it lasts, tell your Roundhouse admin.")
 	case err != nil:
