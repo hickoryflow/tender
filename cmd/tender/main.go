@@ -200,6 +200,13 @@ func join(args []string) error {
 		if m, err := update.ReadMarker(filepath.Dir(cfg.StateFile)); err == nil && m.State == update.Pending {
 			return errors.New("a Tender update is on probation; wait five minutes, then run this again")
 		}
+		// install.sh passes the installed version, so the install line can't
+		// put an older Tender on a joined node, as updates can't either.
+		if old := os.Getenv("TENDER_INSTALLED_VERSION"); old != "" {
+			if c, ok := update.CompareVersions(version, old); ok && c < 0 {
+				return fmt.Errorf("this is Tender %s, older than the installed %s; to install an older version, run tender leave first", version, old)
+			}
+		}
 	}
 	if *check {
 		return nil
@@ -226,9 +233,14 @@ func join(args []string) error {
 			return reinstall(mgr, cfg, cfgPath, st, *proxyURL)
 		}
 		// Roundhouse removed the node, so its key is useless: join afresh
-		// with this code. The old service holds the proxy port the doctor
-		// check needs; the new one adopts any runtimes still running.
+		// with this code. The old node's models are unloaded, since the new
+		// node starts with no placement, and the old service holds the proxy
+		// port the doctor check needs.
 		fmt.Printf("Roundhouse no longer accepts node %s, so this joins again as a new node.\n", st.NodeID)
+		fmt.Println("Unloading the old node's models...")
+		if err := controlCall("/unload", 10*time.Minute); err != nil {
+			fmt.Printf("The service could not unload them (%v); continuing.\n", err)
+		}
 		if err := mgr.Stop(service.DefaultName); err != nil {
 			if s, serr := mgr.Status(service.DefaultName); serr != nil || s.Running {
 				return fmt.Errorf("stopping the service: %w", err)

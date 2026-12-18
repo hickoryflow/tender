@@ -72,7 +72,7 @@ fi
 # Ask the new binary whether join would refuse, such as for another
 # Roundhouse or during an update's probation, before it replaces Tender.
 # It is staged beside the old one, as /tmp may not allow running programs.
-"$new" join --check "$@" "$rh"
+TENDER_INSTALLED_VERSION="$("$old" version 2>/dev/null || true)" "$new" join --check "$@" "$rh"
 mv -f "$new" /usr/local/bin/tender
 echo "Installed /usr/local/bin/tender"
 rm -rf "$tmp"

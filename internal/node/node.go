@@ -326,7 +326,12 @@ func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 	}
 	n.stMu.Unlock()
 	if err != nil {
-		if wasOK && ctx.Err() == nil {
+		var se *control.StatusError
+		switch {
+		case !wasOK || ctx.Err() != nil:
+		case errors.As(err, &se) && se.Status == http.StatusUnauthorized:
+			n.log.Warn("node: Roundhouse refuses this node's key, as after a revoke or with a wrong clock; serving the last placement", "error", err)
+		default:
 			n.log.Warn("node: Roundhouse unreachable; serving the last placement", "error", err)
 		}
 		return

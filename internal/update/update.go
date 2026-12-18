@@ -204,7 +204,7 @@ func (u *Updater) Fetch(ctx context.Context, version string, upd contract.Tender
 	}
 	// A build without a semantic version, such as "dev", takes any version.
 	if _, ok := parseVersion(u.Version); ok {
-		if c, ok := compareVersions(version, u.Version); !ok {
+		if c, ok := CompareVersions(version, u.Version); !ok {
 			return "", u.reject(version, fmt.Errorf("update: %q is not a semantic version", version))
 		} else if c < 0 {
 			return "", u.reject(version, fmt.Errorf("update: %s is older than the running %s", version, u.Version))
@@ -220,10 +220,10 @@ func (u *Updater) Fetch(ctx context.Context, version string, upd contract.Tender
 	return path, nil
 }
 
-// compareVersions compares semantic versions a and b as -1, 0 or 1, ignoring
+// CompareVersions compares semantic versions a and b as -1, 0 or 1, ignoring
 // build metadata such as +dev. ok is false when either is not a semantic
 // version, such as "dev" for a build without a version.
-func compareVersions(a, b string) (c int, ok bool) {
+func CompareVersions(a, b string) (c int, ok bool) {
 	pa, oka := parseVersion(a)
 	pb, okb := parseVersion(b)
 	if !oka || !okb {
