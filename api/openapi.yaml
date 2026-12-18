@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.6.0
+  version: 1.7.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -280,8 +280,19 @@ components:
         model: {type: string}
         runtime: {$ref: '#/components/schemas/RuntimeName'}
         runtime_version: {type: string}
-        runtime_source: {type: string, format: uri, description: "Signed cache link to the runtime package, when the node must install it"}
+        runtime_source: {type: string, format: uri, description: "Signed cache link to a runtime package that is one upstream archive, for nodes on contracts before 1.7.0. Nodes on 1.7.0 and later use runtime_sources when it is present"}
         runtime_sha256: {type: string, description: "Hex SHA-256 of the package at runtime_source. Required with runtime_source. It must equal the hash this Tender build pins for runtime_version on this machine; Tender refuses any other package"}
+        runtime_sources:
+          type: array
+          minItems: 1
+          description: "When the node must install the runtime: signed cache links to the upstream release archives that make up runtime_version on this machine, each stored byte for byte. Tender installs only when the hashes are exactly the set this Tender build pins for runtime_version and this machine, in any order, and refuses anything else. The CUDA llama.cpp build is two archives"
+          items:
+            type: object
+            required: [source, sha256]
+            additionalProperties: false
+            properties:
+              source: {type: string, format: uri}
+              sha256: {type: string, description: Hex SHA-256 of the archive}
         source: {type: string, format: uri, description: Short-lived signed link into Roundhouse's model cache}
         sha256: {type: string}
         size_mb: {type: integer, minimum: 0}

@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.6.0"
+const ContractVersion = "1.7.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -102,16 +102,23 @@ type Placement struct {
 }
 
 type PlacedModel struct {
-	Model          string      `json:"model"`
-	Runtime        RuntimeName `json:"runtime"`
-	RuntimeVersion string      `json:"runtime_version"`
-	RuntimeSource  string      `json:"runtime_source,omitempty"`
-	RuntimeSHA256  string      `json:"runtime_sha256,omitempty"`
-	Source         string      `json:"source"`
-	SHA256         string      `json:"sha256"`
-	SizeMB         int64       `json:"size_mb,omitempty"`
-	Context        int         `json:"context"`
-	MemoryMB       int64       `json:"memory_mb"`
+	Model          string           `json:"model"`
+	Runtime        RuntimeName      `json:"runtime"`
+	RuntimeVersion string           `json:"runtime_version"`
+	RuntimeSource  string           `json:"runtime_source,omitempty"`
+	RuntimeSHA256  string           `json:"runtime_sha256,omitempty"`
+	RuntimeSources []RuntimeArchive `json:"runtime_sources,omitempty"`
+	Source         string           `json:"source"`
+	SHA256         string           `json:"sha256"`
+	SizeMB         int64            `json:"size_mb,omitempty"`
+	Context        int              `json:"context"`
+	MemoryMB       int64            `json:"memory_mb"`
+}
+
+// RuntimeArchive is one upstream runtime archive in Roundhouse's cache.
+type RuntimeArchive struct {
+	Source string `json:"source"`
+	SHA256 string `json:"sha256"`
 }
 
 type EventType string
