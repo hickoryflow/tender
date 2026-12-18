@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hickoryflow/tender/internal/config"
 	"github.com/hickoryflow/tender/internal/control"
@@ -13,13 +16,20 @@ import (
 )
 
 // A node that Roundhouse revoked must join afresh with a new code instead of
-// keeping its dead key, while a node it still accepts keeps its identity.
+// keeping its dead key, while a node it still accepts, or that only has a
+// wrong clock, keeps its identity.
 func TestRejoinAfterRevoke(t *testing.T) {
-	mock, err := mockroundhouse.New(mockroundhouse.Options{})
+	// shift moves Roundhouse's clock, both for signatures and its Date header.
+	var shift atomic.Int64
+	now := func() time.Time { return time.Now().Add(time.Duration(shift.Load())) }
+	mock, err := mockroundhouse.New(mockroundhouse.Options{Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(mock)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", now().UTC().Format(http.TimeFormat))
+		mock.ServeHTTP(w, r)
+	}))
 	defer srv.Close()
 	cfg := config.Config{RoundhouseURL: srv.URL, StateFile: filepath.Join(t.TempDir(), "state.json")}
 	ctx := context.Background()
@@ -35,6 +45,11 @@ func TestRejoinAfterRevoke(t *testing.T) {
 	if revoked, err := keyRevoked(cfg, resp.NodeID); err != nil || revoked {
 		t.Fatalf("accepted node: revoked=%v err=%v, want a reinstall", revoked, err)
 	}
+	shift.Store(int64(2 * time.Minute))
+	if revoked, err := keyRevoked(cfg, resp.NodeID); err == nil || revoked {
+		t.Fatalf("skewed clock: revoked=%v err=%v, want an error and no fresh join", revoked, err)
+	}
+	shift.Store(0)
 
 	if err := mock.Revoke(resp.NodeID); err != nil {
 		t.Fatal(err)

@@ -282,7 +282,9 @@ func join(args []string) error {
 }
 
 // keyRevoked makes one signed, read-only call and reports whether Roundhouse
-// refuses this node's key with a 401, as after an admin removed the node.
+// refuses this node's key with a 401, as after an admin removed the node. A
+// 401 while this clock is more than identity.MaxSkew from Roundhouse's is an
+// error instead: the key may be fine, and a new node would fail the same way.
 func keyRevoked(cfg config.Config, nodeID string) (bool, error) {
 	id, err := identity.Load(cfg.KeyFile())
 	if err != nil {
@@ -293,6 +295,9 @@ func keyRevoked(cfg config.Config, nodeID string) (bool, error) {
 	_, err = control.New(cfg.RoundhouseURL, id, nodeID).Placement(ctx)
 	var se *control.StatusError
 	if errors.As(err, &se) && se.Status == http.StatusUnauthorized {
+		if se.Skew > identity.MaxSkew || se.Skew < -identity.MaxSkew {
+			return false, fmt.Errorf("this computer's clock is %d seconds off from Roundhouse's; fix the time and paste the line again (the join code is still unused)", int(se.Skew.Abs().Seconds()))
+		}
 		return true, nil
 	}
 	if err != nil {

@@ -349,6 +349,9 @@ func roundhouse(cfg config.Config, st *state.State, stErr error) Check {
 	_, err := control.New(rh, id, st.NodeID).Placement(ctx)
 	var se *control.StatusError
 	switch {
+	case errors.As(err, &se) && se.Status == 401 && (se.Skew > identity.MaxSkew || se.Skew < -identity.MaxSkew):
+		return fail(name, fmt.Sprintf("This computer's clock is %d seconds off from Roundhouse's, so Roundhouse refuses its calls", int(se.Skew.Abs().Seconds())),
+			"Fix the time, for example by turning on automatic time sync, then run sudo tender doctor again.")
 	case errors.As(err, &se) && se.Status == 401:
 		return fail(name, "Roundhouse at "+rh+" no longer accepts this node; it may have been removed there",
 			"Get a new join code from Roundhouse and paste the install line again; it joins this machine as a new node.")

@@ -46,6 +46,10 @@ func New(baseURL string, id *identity.Identity, nodeID string) *Client {
 type StatusError struct {
 	Status  int
 	Message string // the error field of the reply, when present
+	// Skew is how far this machine's clock is ahead of the server's, from
+	// the reply's Date header, or zero when it had none. A signed call
+	// refused with 401 and a Skew over identity.MaxSkew failed on the clock.
+	Skew time.Duration
 }
 
 func (e *StatusError) Error() string {
@@ -146,11 +150,11 @@ func (c *Client) do(ctx context.Context, method, path string, signed bool, in an
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
+	now := time.Now
+	if c.Now != nil {
+		now = c.Now
+	}
 	if signed {
-		now := time.Now
-		if c.Now != nil {
-			now = c.Now
-		}
 		c.Identity.Sign(req, c.NodeID, body, now())
 	}
 	resp, err := c.HTTP.Do(req)
@@ -167,7 +171,11 @@ func (c *Client) do(ctx context.Context, method, path string, signed bool, in an
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(data, &e)
-		return &StatusError{Status: resp.StatusCode, Message: e.Message}
+		se := &StatusError{Status: resp.StatusCode, Message: e.Message}
+		if date, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
+			se.Skew = now().Sub(date)
+		}
+		return se
 	}
 	if out == nil {
 		return nil
