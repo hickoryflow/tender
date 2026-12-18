@@ -204,14 +204,10 @@ func TestEnrollRefusals(t *testing.T) {
 	if _, err := client.Enroll(ctx, token, "h", "0.1.0", "http://127.0.0.1:8740"); err != nil {
 		t.Fatal(err)
 	}
-	// The same key with a fresh token is a duplicate node.
-	if _, err := client.Enroll(ctx, mock.IssueJoinToken(), "h", "0.1.0", "http://127.0.0.1:8740"); !errors.As(err, &se) || se.Status != http.StatusConflict {
-		t.Fatalf("duplicate key: %v", err)
-	}
-	// A used token is gone, even for a new key.
+	// A used token is refused, even for a new key.
 	other, _ := identity.Generate()
 	c2 := control.New(client.BaseURL, other, "")
-	if _, err := c2.Enroll(ctx, token, "h2", "0.1.0", "http://127.0.0.1:8740"); !errors.As(err, &se) || se.Status != http.StatusUnauthorized {
+	if _, err := c2.Enroll(ctx, token, "h2", "0.1.0", "http://127.0.0.1:8740"); !errors.As(err, &se) || se.Status != http.StatusConflict {
 		t.Fatalf("reused token: %v", err)
 	}
 }

@@ -49,7 +49,7 @@ type Server struct {
 	mux      *http.ServeMux
 
 	mu     sync.Mutex
-	tokens map[string]bool // unused join tokens
+	tokens map[string]bool // join tokens issued: true until used
 	nodes  map[string]*node
 	order  []string
 	// releases are Tender binaries served from /cache/tender/{version}.
@@ -173,6 +173,20 @@ func (s *Server) getRelease(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "tender", time.Time{}, bytes.NewReader(b))
 }
 
+// Revoke removes a node's key, as an admin revoke in Roundhouse does: the
+// node stays listed, its signed calls get 401, and it needs a new join code
+// to come back as a new node.
+func (s *Server) Revoke(nodeID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[nodeID]
+	if !ok {
+		return ErrUnknownNode
+	}
+	n.publicKey = nil
+	return nil
+}
+
 // Placement returns a node's current desired placement.
 func (s *Server) Placement(nodeID string) (contract.Placement, error) {
 	s.mu.Lock()
@@ -248,24 +262,26 @@ func (s *Server) enroll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Status codes follow Roundhouse: 422 for a bad key, 401 for an unknown
+	// token, 409 for a used one. Like Roundhouse, it accepts a key that
+	// another node already has.
 	pub, err := base64.StdEncoding.DecodeString(req.PublicKey)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
-		writeError(w, http.StatusBadRequest, "public_key is not a base64 Ed25519 key")
+		writeError(w, http.StatusUnprocessableEntity, "public_key is not a base64 Ed25519 key")
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.tokens[req.Token] {
-		writeError(w, http.StatusUnauthorized, "unknown or used join token")
+	unused, issued := s.tokens[req.Token]
+	if !issued {
+		writeError(w, http.StatusUnauthorized, "unknown join token")
 		return
 	}
-	for _, n := range s.nodes {
-		if n.publicKey.Equal(ed25519.PublicKey(pub)) {
-			writeError(w, http.StatusConflict, "public key already enrolled")
-			return
-		}
+	if !unused {
+		writeError(w, http.StatusConflict, "the join token has already been used")
+		return
 	}
-	delete(s.tokens, req.Token)
+	s.tokens[req.Token] = false
 	id := "node_" + randomHex(8)
 	s.nodes[id] = &node{
 		publicKey:     pub,
@@ -298,8 +314,8 @@ func (s *Server) signed(h signedHandler) http.HandlerFunc {
 		s.mu.Lock()
 		n, ok := s.nodes[id]
 		s.mu.Unlock()
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "unknown node")
+		if !ok || n.publicKey == nil {
+			writeError(w, http.StatusUnauthorized, "unknown or revoked node")
 			return
 		}
 		if err := identity.Verify(n.publicKey, r, body, s.now()); err != nil {

@@ -16,6 +16,7 @@ import (
 //
 //	POST /admin/join-tokens                      -> {"token": "..."}
 //	GET  /admin/nodes                            -> ["node_...", ...]
+//	POST /admin/nodes/{id}/revoke                -> 204
 //	GET  /admin/nodes/{id}/placement             -> Placement
 //	PUT  /admin/nodes/{id}/placement             {"models": [PlacedModel...]} -> Placement with the next version
 //	GET  /admin/nodes/{id}/heartbeats            -> [Heartbeat...]
@@ -29,6 +30,9 @@ func (s *Server) adminRoutes(m *http.ServeMux) {
 	})
 	m.HandleFunc("GET /admin/nodes", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, append([]string{}, s.Nodes()...))
+	})
+	m.HandleFunc("POST /admin/nodes/{id}/revoke", func(w http.ResponseWriter, r *http.Request) {
+		writeResult(w, nil, s.Revoke(r.PathValue("id")))
 	})
 	m.HandleFunc("GET /admin/nodes/{id}/placement", func(w http.ResponseWriter, r *http.Request) {
 		p, err := s.Placement(r.PathValue("id"))
