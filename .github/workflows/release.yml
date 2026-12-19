@@ -1,0 +1,35 @@
+# Builds, signs and publishes a release when a v<version> tag is pushed. Tags
+# only: pull requests never run it, so they never see the release key.
+# Portable on purpose, like ci.yml: Forgejo Actions runs this file unchanged.
+# Only checkout and setup-go are actions; everything else is shell.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and sign
+        env:
+          TENDER_RELEASE_KEY: ${{ secrets.TENDER_RELEASE_KEY }}
+        run: |
+          if [ -z "$TENDER_RELEASE_KEY" ]; then
+            echo "The TENDER_RELEASE_KEY secret is not set; refusing to build a dev-key release." >&2
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$TENDER_RELEASE_KEY" > "$key")
+          RELEASE_KEY="$key" sh scripts/release.sh "${GITHUB_REF_NAME#v}"
+      - name: Publish
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh scripts/publish-release.sh "$GITHUB_REF_NAME" dist

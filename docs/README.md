@@ -22,7 +22,7 @@ How Tender works, for people changing it.
 | [architecture/overview.md](architecture/overview.md) | The control loop, proxy, runtime adapters, placement loop, failure handling and updates |
 | [architecture/operations.md](architecture/operations.md) | Commands, config file, file locations and service behaviour |
 | [architecture/contract.md](architecture/contract.md) | The API between Tender and Roundhouse, defined in `api/openapi.yaml` |
-| [architecture/release-key.md](architecture/release-key.md) | Making the release signing key and cutting a release |
+| [architecture/release-key.md](architecture/release-key.md) | Making the release signing key and cutting a release with a tag |
 | [architecture/decisions.md](architecture/decisions.md) | Settled design decisions |
 | [architecture/spikes/](architecture/spikes/) | How each runtime and service manager was confirmed to work |
 

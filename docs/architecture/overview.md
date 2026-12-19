@@ -113,7 +113,7 @@ Details:
 An admin updates one node at a time from the Roundhouse console. Tender never updates itself on its own.
 
 1. The heartbeat reply carries `tender_version_wanted` and a `tender_update` with a signed cache link.
-2. Tender downloads the binary and verifies its signature against a release key built into the running binary. That key is kept offline, so a compromised Roundhouse cannot push code to nodes.
+2. Tender downloads the binary and verifies its signature against a release key built into the running binary. Its private half is kept offline and in the release workflow's secret, never on Roundhouse, so a compromised Roundhouse cannot push code to nodes.
 3. Tender drains, swaps the binary and restarts through the service manager. Runtime processes keep running and the new Tender adopts them, so no model reloads.
 4. If the new version sends no healthy heartbeat within five minutes, the previous binary is restored.
 
