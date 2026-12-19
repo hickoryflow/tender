@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.7.0
+  version: 1.8.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -203,6 +203,7 @@ components:
       additionalProperties: false
       properties:
         tender_version: {type: string, description: "The running Tender version. A build that carries the development release key ends in +dev and must never run on a real node"}
+        contract_version: {type: string, description: "The contract version this Tender build implements, such as 1.8.0. Nodes on 1.8.0 and later always send it; older nodes leave it out"}
         hardware:
           type: object
           required: [os, accelerator, memory_total_mb, memory_free_mb]
@@ -295,6 +296,10 @@ components:
               sha256: {type: string, description: Hex SHA-256 of the archive}
         source: {type: string, format: uri, description: Short-lived signed link into Roundhouse's model cache}
         sha256: {type: string}
+        source_format:
+          type: string
+          enum: [tar]
+          description: "Only on llamacpp models, contract 1.8.0 and later. tar: source is an uncompressed tar of one GGUF split into several files, at the archive's top level, regular files only, named <stem>-00001-of-0000N.gguf through <stem>-0000N-of-0000N.gguf with nothing else; sha256 and size_mb are the tar's. Tender unpacks it into one directory and starts llama-server on the -00001- file, which finds its siblings next to it. While unpacking, the node needs about size_mb plus the largest split free. Absent: source is one GGUF file, as before. vLLM and MLX sources are always tars and never carry it. Roundhouse sends it only to nodes whose heartbeat reports contract_version 1.8.0 or later"
         size_mb: {type: integer, minimum: 0}
         context: {type: integer, minimum: 0}
         memory_mb: {type: integer, minimum: 0}
