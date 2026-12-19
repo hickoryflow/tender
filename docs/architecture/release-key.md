@@ -26,21 +26,31 @@ Anyone who can push a `v` tag, or change the workflow on `main`, can sign a rele
 
 ## Make a release
 
-Tag the commit and push the tag:
+Before the first release, three things must be in place: the private key in the `TENDER_RELEASE_KEY` repository secret, its public key in Roundhouse's `TENDER_RELEASE_PUBLIC_KEY`, and the Tender repository set to public, because Roundhouse can't download release files from a private repository.
 
-```sh
-git tag v1.0.0
-git push origin v1.0.0
-```
+1. **Tag main.** The tag is the version, so nothing is bumped by hand:
 
-The release workflow builds and signs the binaries and publishes a release named `v1.0.0` with all the files attached. Roundhouse takes it from there. If the workflow fails partway, delete the draft release it left and run it again.
+   ```sh
+   git tag v1.0.0
+   git push origin v1.0.0
+   ```
 
-To build by hand instead, with the key file:
+2. **The release workflow builds it.** It builds Tender for linux-amd64, linux-arm64 and darwin-arm64, signs each with the key in the secret, and publishes a release named `v1.0.0`. It stays a draft until every file is up. The files are `tender-1.0.0-<os>-<arch>`, each with a `.sha256` and a `.sig`, plus `install.sh`. If the workflow fails partway, delete the draft release it left and run it again.
+
+3. **Load it in Roundhouse.** In the console, open **Nodes**, find the **Tender releases** card, press **Check now** (or wait for the hourly check), then **Load**. Roundhouse checks the signature against its `TENDER_RELEASE_PUBLIC_KEY` and imports the release.
+
+4. **Update the machines.** Use **Update Tender** on each machine's page in Roundhouse.
+
+From then on, new machines install this version with the line shown under **Add a machine**. A machine on a dev-key build needs the install line run once more; it keeps its identity and models. The install line won't replace a release-key build with one carrying another key.
+
+Roundhouse finds the release files by name, so keep the names above exactly as they are. To change them, agree it with the Roundhouse coordinator first.
+
+### By hand
+
+Without the workflow, build with the key file:
 
 ```sh
 RELEASE_KEY=/path/on/usb/tender-release.key sh scripts/release.sh 1.0.0
 ```
 
 and load `dist/` on the Roundhouse server with `php artisan tender:release 1.0.0 /path/to/dist`.
-
-From then on, new machines install this version with the line shown under **Add a machine**. Existing machines get it with **Update Tender** on their page, if they run a build with the same key. A machine on a dev-key build needs the install line run once more; it keeps its identity and models. The install line won't replace a release-key build with one carrying another key.
