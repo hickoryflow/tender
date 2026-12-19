@@ -57,6 +57,13 @@ All three runtimes share one supervision design. Ollama is not supported because
 
 Each server process leads its own process group. On unload, and after a crash before a restart, Tender kills the whole group, because vLLM's engine core outlives a crashed API server and keeps its memory. When a server crashed while Tender was down, the next start kills what is left of its group. A pid cannot be reused while its group has members, so the leftovers can only be the crashed server's. A pid that is running again with another start time belongs to another program, and Tender leaves it and its group alone.
 
+### llama.cpp models
+
+- **One file.** A GGUF downloads to `<model_dir>/<name>.gguf`, with its checksum in `<name>.gguf.sha256`. A `/` in a model name becomes `--`.
+- **Split GGUF** (`source_format: tar`, contract 1.8.0). A model too big for one file, such as Qwen4-35B-A3B, comes as an uncompressed tar of `<stem>-0000k-of-0000N.gguf` splits. The tar downloads to `<model_dir>/.downloads/<name>.gguf.tar` like any file, checked against its checksum, and unpacks into `<model_dir>/<name>/`. Tender reads every header first and refuses a compressed tar, any entry that is not a top-level regular file with that name, and anything but one complete set. Then it copies the splits out last first and cuts the tar off after each, so the disk holds the tar plus at most its largest split: 821.6 MB peak for a 491.4 MB tar whose largest split is 330.2 MB. The tar's checksum goes in `<name>.sha256`, which marks the directory complete, and llama-server starts on the `-00001-` file, which also holds the metadata that marks an embedding model.
+- **Disk for splits.** The fit check counts `size_mb`, since the largest split is unknown before the download. Once the headers are read, Tender refuses to unpack when the largest split does not fit in free space, and keeps the tar so it resumes when space frees. An unpack that stops part way leaves a cut tar and no `.sha256`, so the next attempt downloads the tar again.
+- **Changing shape.** Downloading a model in one shape removes its other shape, so each model is on disk once.
+
 ### vLLM and MLX
 
 - **Install.** A pinned uv puts a managed Python 3.12 and a venv in `<runtimes>/<runtime>/<version>`, then installs `vllm==0.35.0` (CUDA build, CPU build for tests) or `mlx-lm==0.32.2`. vLLM first checks `nvidia-smi` (found as in NVIDIA detection above) and stops with "no NVIDIA driver found" without it, then checks that torch sees the GPU. MLX needs native arm64 macOS 14 or later and checks that Metal is available.
@@ -93,7 +100,7 @@ Tender compares what Roundhouse wants with what the node has, and closes the gap
 
 Details:
 
-- **Fit check.** The memory the additions need (`memory_mb`) must fit in free system memory, plus free NVIDIA GPU memory from `nvidia-smi` when it is installed, plus what the removed models hold. Apple silicon and the DGX Spark share one memory between CPU and GPU, so system memory already covers them (`nvidia-smi` reports no separate memory there). Heartbeats still report system memory only, because the contract has no GPU memory field. Downloads (`size_mb`, for files not already on disk) must fit in free disk and under `disk_limit_gb`. A runtime the node has no adapter for is also a rejection.
+- **Fit check.** The memory the additions need (`memory_mb`) must fit in free system memory, plus free NVIDIA GPU memory from `nvidia-smi` when it is installed, plus what the removed models hold. Apple silicon and the DGX Spark share one memory between CPU and GPU, so system memory already covers them (`nvidia-smi` reports no separate memory there). Heartbeats still report system memory only, because the contract has no GPU memory field. Downloads (`size_mb`, for files not already on disk) must fit in free disk and under `disk_limit_gb`. A split GGUF also needs room for its largest split while it unpacks, which Tender checks before unpacking (see llama.cpp models). A runtime the node has no adapter for is also a rejection.
 - **What counts as a change.** A model is reloaded when its runtime, runtime version, checksum or context changes. The `source` link is ignored, since it changes on every fetch.
 - **Time limits.** Draining waits up to 2 minutes, then unloads anyway. A loaded model has 10 minutes to pass its health check.
 - **A model that fails to come up** is reported `failed` and the rest of the placement still applies. The next placement version retries it.

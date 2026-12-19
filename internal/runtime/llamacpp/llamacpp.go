@@ -5,6 +5,7 @@ package llamacpp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -26,7 +27,7 @@ import (
 // Config says where the adapter keeps its files.
 type Config struct {
 	RuntimeDir string // installs go in RuntimeDir/llamacpp/<version>
-	ModelDir   string // GGUF files, one per model
+	ModelDir   string // GGUF files, or directories of split GGUF files, one per model
 	StateDir   string // pid and log files of the server processes
 	HTTPClient *http.Client
 	// Accelerator forces "cpu", "cuda" or "metal"; empty picks one for the machine.
@@ -70,8 +71,13 @@ func (a *Adapter) modelFile(model string) (string, error) {
 	return filepath.Join(a.cfg.ModelDir, name+".gguf"), nil
 }
 
-// ListModels lists the verified GGUF files in ModelDir. The checksum comes
-// from the .sha256 file Download writes next to each model.
+// splitDir is the directory a split model unpacks into: the model's file
+// path without .gguf. Its .sha256 file next to it marks it complete.
+func splitDir(path string) string { return strings.TrimSuffix(path, ".gguf") }
+
+// ListModels lists the verified GGUF files in ModelDir and the complete split
+// models. The checksum comes from the .sha256 file Download writes next to
+// each model: the file's for a single GGUF, the tar's for a split one.
 func (a *Adapter) ListModels(ctx context.Context) ([]rt.ModelFile, error) {
 	paths, err := filepath.Glob(filepath.Join(a.cfg.ModelDir, "*.gguf"))
 	if err != nil {
@@ -91,18 +97,104 @@ func (a *Adapter) ListModels(ctx context.Context) ([]rt.ModelFile, error) {
 			Bytes:  fi.Size(),
 		})
 	}
+	// Split models. vLLM and MLX keep their model directories here too, with
+	// the same .sha256 marker, but those hold no -00001- GGUF file.
+	sums, err := filepath.Glob(filepath.Join(a.cfg.ModelDir, "*.sha256"))
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range sums {
+		dir := strings.TrimSuffix(p, ".sha256")
+		if _, ok := firstSplit(dir); !ok {
+			continue
+		}
+		var size int64
+		files, _ := filepath.Glob(filepath.Join(dir, "*.gguf"))
+		for _, f := range files {
+			if fi, err := os.Stat(f); err == nil {
+				size += fi.Size()
+			}
+		}
+		sum, _ := os.ReadFile(p)
+		out = append(out, rt.ModelFile{
+			Model:  strings.ReplaceAll(filepath.Base(dir), "--", "/"),
+			Path:   dir,
+			SHA256: strings.TrimSpace(string(sum)),
+			Bytes:  size,
+		})
+	}
 	return out, nil
 }
 
+// Download fetches a single GGUF file, or with source_format tar fetches the
+// tar of a split GGUF and unpacks it in place. Either replaces the model's
+// other shape, so a model is on disk in one shape at a time.
 func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress rt.Progress) error {
 	path, err := a.modelFile(m.Model)
 	if err != nil {
 		return err
 	}
-	if err := download.Fetch(ctx, a.cfg.HTTPClient, m.Source, path, m.SHA256, progress); err != nil {
+	sum := strings.ToLower(m.SHA256)
+	dir := splitDir(path)
+	switch m.SourceFormat {
+	case "":
+		if _, ok := firstSplit(dir); ok {
+			os.Remove(dir + ".sha256")
+			if err := os.RemoveAll(dir); err != nil {
+				return err
+			}
+		}
+		if err := download.Fetch(ctx, a.cfg.HTTPClient, m.Source, path, m.SHA256, progress); err != nil {
+			return err
+		}
+		return os.WriteFile(path+".sha256", []byte(sum+"\n"), 0o644)
+	case "tar":
+	default:
+		return fmt.Errorf("llamacpp: %s has source_format %q, which this Tender does not know", m.Model, m.SourceFormat)
+	}
+
+	if b, err := os.ReadFile(dir + ".sha256"); err == nil && strings.TrimSpace(string(b)) == sum {
+		if _, ok := firstSplit(dir); ok {
+			return nil
+		}
+	}
+	// An unpack that stopped part way leaves a directory without its
+	// .sha256 file and a cut tar, which Fetch downloads again.
+	for _, p := range []string{dir + ".sha256", path, path + ".sha256"} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
-	return os.WriteFile(path+".sha256", []byte(strings.ToLower(m.SHA256)+"\n"), 0o644)
+	archive := filepath.Join(a.cfg.ModelDir, ".downloads", filepath.Base(dir)+".gguf.tar")
+	if err := download.Fetch(ctx, a.cfg.HTTPClient, m.Source, archive, m.SHA256, progress); err != nil {
+		return err
+	}
+	if err := unpackSplits(archive, dir); err != nil {
+		return fmt.Errorf("llamacpp: unpacking %s: %w", m.Model, err)
+	}
+	os.Remove(archive)
+	return os.WriteFile(dir+".sha256", []byte(sum+"\n"), 0o644)
+}
+
+// modelPath is the GGUF file llama-server loads for m: the model's file, or
+// a split model's -00001- file. It fails when the model is not downloaded.
+func (a *Adapter) modelPath(m contract.PlacedModel) (string, error) {
+	path, err := a.modelFile(m.Model)
+	if err != nil {
+		return "", err
+	}
+	if m.SourceFormat == "tar" {
+		dir := splitDir(path)
+		if first, ok := firstSplit(dir); ok && fileExists(dir+".sha256") {
+			return first, nil
+		}
+	} else if fileExists(path) {
+		return path, nil
+	}
+	return "", fmt.Errorf("llamacpp: model %s is not downloaded", m.Model)
 }
 
 // serverArgs is the llama-server command line for one model. It keeps prompts
@@ -190,12 +282,9 @@ func (a *Adapter) spec(model, version string, args []string) (supervise.Spec, er
 // running, and returns once it accepts connections. The model may still be
 // loading then; Health reports when it is ready.
 func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
-	path, err := a.modelFile(m.Model)
+	path, err := a.modelPath(m)
 	if err != nil {
 		return err
-	}
-	if !fileExists(path) {
-		return fmt.Errorf("llamacpp: model %s is not downloaded", m.Model)
 	}
 
 	a.mu.Lock()

@@ -290,6 +290,7 @@ func (n *Node) placementWorker(ctx context.Context) {
 func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 	hb := contract.Heartbeat{
 		TenderVersion:    n.cfg.TenderVersion,
+		ContractVersion:  contract.ContractVersion,
 		Hardware:         n.cfg.Hardware(),
 		ModelsLoaded:     n.loop.Loaded(),
 		QueueDepth:       n.proxy.QueueDepth(),

@@ -7,7 +7,7 @@
 | Call | Direction | Purpose |
 | --- | --- | --- |
 | `POST /api/nodes/enroll` | Tender to Roundhouse | Trades a one-time join token and the node's new public key for a node ID and Roundhouse's public key. Also sends the proxy URL Roundhouse should use |
-| `POST /api/nodes/{id}/heartbeat` | Tender to Roundhouse | Reports hardware (CPU architecture, and on NVIDIA nodes GPU utilization and, when the GPUs have their own, GPU memory), runtimes, models and queue depth every 10 seconds. The reply carries the current placement version and any Tender update wanted |
+| `POST /api/nodes/{id}/heartbeat` | Tender to Roundhouse | Reports the contract version it speaks (`contract_version`, since Roundhouse sends split GGUF models only to nodes on contract 1.8.0 or later), hardware (CPU architecture, and on NVIDIA nodes GPU utilization and, when the GPUs have their own, GPU memory), runtimes, models and queue depth every 10 seconds. The reply carries the current placement version and any Tender update wanted |
 | `GET /api/nodes/{id}/placement` | Tender to Roundhouse | Fetches the desired models when the placement version changes |
 | `POST /api/nodes/{id}/events` | Tender to Roundhouse | Reports downloads, loads, unloads, drains, rejections and failures |
 | `DELETE /api/nodes/{id}` | Tender to Roundhouse | Removes the node on `tender leave`, the same as an admin revoke. A repeat call gets 401 because the key is gone, which Tender treats as already removed |
