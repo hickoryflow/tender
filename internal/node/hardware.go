@@ -119,20 +119,28 @@ func linuxMemory() (total, free int64) {
 	return total, free
 }
 
-// darwinMemory reads hw.memsize and counts free, inactive and speculative
-// pages from vm_stat as available, as Activity Monitor does.
+// darwinMemory reads hw.memsize and vm_stat; see availableFromVMStat.
 func darwinMemory() (total, free int64) {
+	var bytes int64
 	if out, err := exec.Command("sysctl", "-n", "hw.memsize").Output(); err == nil {
-		b, _ := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
-		total = b >> 20
+		bytes, _ = strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
 	}
 	out, err := exec.Command("vm_stat").Output()
 	if err != nil {
-		return total, 0
+		return bytes >> 20, 0
 	}
+	return bytes >> 20, availableFromVMStat(string(out), bytes) >> 20
+}
+
+// availableFromVMStat returns the bytes available out of total, as Activity
+// Monitor counts them: total minus app memory (anonymous pages that aren't
+// purgeable), wired memory and memory the compressor occupies, clamped to
+// [0, total]. Free plus inactive pages alone miss the reclaimable file cache
+// macOS keeps in active pages, which understates it by half on an idle Mac.
+func availableFromVMStat(vmstat string, total int64) int64 {
 	page := int64(4096)
-	var pages int64
-	for _, line := range strings.Split(string(out), "\n") {
+	var anon, purgeable, wired, compressed int64
+	for _, line := range strings.Split(vmstat, "\n") {
 		if i := strings.Index(line, "page size of "); i >= 0 {
 			if n, err := strconv.ParseInt(strings.Fields(line[i+len("page size of "):])[0], 10, 64); err == nil {
 				page = n
@@ -143,11 +151,18 @@ func darwinMemory() (total, free int64) {
 		if !ok {
 			continue
 		}
+		n, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(val), "."), 10, 64)
 		switch name {
-		case "Pages free", "Pages inactive", "Pages speculative":
-			n, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(val), "."), 10, 64)
-			pages += n
+		case "Anonymous pages":
+			anon = n
+		case "Pages purgeable":
+			purgeable = n
+		case "Pages wired down":
+			wired = n
+		case "Pages occupied by compressor":
+			compressed = n
 		}
 	}
-	return total, pages * page >> 20
+	avail := total - (anon-purgeable+wired+compressed)*page
+	return min(max(avail, 0), total)
 }
