@@ -94,7 +94,7 @@ Tender compares what Roundhouse wants with what the node has, and closes the gap
 3. It checks memory and disk for the additions. If they do not fit, it reports a rejection and changes nothing.
 4. It drains each model being removed: it takes no new requests, lets running ones finish or reach a time limit, then unloads the model.
 5. It installs the runtime if the node lacks it, downloads any missing model and reports progress.
-6. It loads each new model, waits for a health check, runs one test prompt and measures tokens per second.
+6. It loads each new model, waits for a health check, runs one test prompt and measures tokens per second. An embedding model, which llama.cpp marks with a `pooling_type` key in its GGUF metadata, cannot generate text, so it gets one tiny `/v1/embeddings` request instead and reports 0 tokens per second.
 7. It reports the model ready, and Roundhouse starts routing requests to it.
 8. It saves the applied placement and the model inventory to the state file.
 

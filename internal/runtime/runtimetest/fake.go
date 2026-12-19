@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 
 	"github.com/hickoryflow/tender/internal/contract"
@@ -186,11 +187,23 @@ func (f *Fake) Endpoint(model string) (string, bool) {
 	return "", false
 }
 
+// Embedding reports models named embed* as embedding models.
+func (f *Fake) Embedding(model string) bool { return strings.HasPrefix(model, "embed") }
+
 // handler answers /v1/chat/completions for model: a stream of three chunks
 // when "stream" is true, otherwise one JSON reply with usage and llama.cpp's
-// timings.
+// timings. An embedding model answers /v1/embeddings only, and chat with a
+// 500, as llama-server does.
 func (f *Fake) handler(model string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.Embedding(model) {
+			if r.URL.Path != "/v1/embeddings" {
+				http.Error(w, "the current context does not support logits computation", http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprintf(w, `{"model":%q,"data":[{"embedding":[0.1,0.2]}]}`, model)
+			return
+		}
 		if r.URL.Path != "/v1/chat/completions" {
 			http.NotFound(w, r)
 			return

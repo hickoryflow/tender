@@ -46,9 +46,10 @@ type Adapter struct {
 }
 
 type server struct {
-	proc *supervise.Process
-	port int
-	args []string
+	proc      *supervise.Process
+	port      int
+	args      []string
+	embedding bool
 }
 
 var _ rt.Adapter = (*Adapter)(nil)
@@ -286,13 +287,14 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	if err != nil {
 		return err
 	}
+	embedding := isEmbeddingModel(path)
 
 	a.mu.Lock()
 	s := a.procs[m.Model]
 	a.mu.Unlock()
 	if s != nil {
 		st := s.proc.State()
-		if (st == supervise.Running || st == supervise.Restarting) && slices.Equal(s.args, serverArgs(path, m.Model, s.port, m.Context, isEmbeddingModel(path))) {
+		if (st == supervise.Running || st == supervise.Restarting) && slices.Equal(s.args, serverArgs(path, m.Model, s.port, m.Context, embedding)) {
 			return waitListening(ctx, s)
 		}
 		if err := a.Unload(ctx, m.Model); err != nil {
@@ -315,7 +317,7 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 			return err
 		}
 	}
-	args := serverArgs(path, m.Model, port, m.Context, isEmbeddingModel(path))
+	args := serverArgs(path, m.Model, port, m.Context, embedding)
 	spec, err := a.spec(m.Model, m.RuntimeVersion, args)
 	if err != nil {
 		return err
@@ -331,7 +333,7 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	if err != nil {
 		return err
 	}
-	s = &server{proc: proc, port: port, args: args}
+	s = &server{proc: proc, port: port, args: args, embedding: embedding}
 	a.mu.Lock()
 	a.procs[m.Model] = s
 	a.mu.Unlock()
@@ -420,6 +422,15 @@ func (a *Adapter) Health(ctx context.Context, model string) error {
 		return fmt.Errorf("llamacpp: %s health: %s", model, resp.Status)
 	}
 	return nil
+}
+
+// Embedding reports whether the loaded model is an embedding model, which
+// serves /v1/embeddings and cannot generate text.
+func (a *Adapter) Embedding(model string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := a.procs[model]
+	return s != nil && s.embedding
 }
 
 func (a *Adapter) Endpoint(model string) (string, bool) {

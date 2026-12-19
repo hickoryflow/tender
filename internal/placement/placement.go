@@ -570,10 +570,15 @@ func (l *Loop) waitHealthy(ctx context.Context, ad runtime.Adapter, name string)
 // returns tokens per second. It prefers the generation rate llama.cpp reports
 // in timings, which leaves out prompt processing, and otherwise divides the
 // completion tokens by the wall time. Nothing from the reply is logged.
+// An embedding model cannot generate text, so it gets one tiny embeddings
+// request instead and reports 0 tokens per second.
 func (l *Loop) testPrompt(ctx context.Context, ad runtime.Adapter, name string) (float64, error) {
 	base, ok := ad.Endpoint(name)
 	if !ok {
 		return 0, fmt.Errorf("test prompt: model has no endpoint")
+	}
+	if e, ok := ad.(interface{ Embedding(model string) bool }); ok && e.Embedding(name) {
+		return 0, l.testEmbedding(ctx, base, name)
 	}
 	body, _ := json.Marshal(map[string]any{
 		"model":      name,
@@ -615,6 +620,34 @@ func (l *Loop) testPrompt(ctx context.Context, ad runtime.Adapter, name string) 
 		return float64(out.Usage.CompletionTokens) / elapsed.Seconds(), nil
 	}
 	return 0, fmt.Errorf("test prompt: runtime generated no tokens")
+}
+
+// testEmbedding sends one tiny embeddings request straight to the runtime and
+// checks that it returns a vector.
+func (l *Loop) testEmbedding(ctx context.Context, base, name string) error {
+	body, _ := json.Marshal(map[string]any{"model": name, "input": "hello"})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/embeddings", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := l.cfg.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("test embedding: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("test embedding: runtime replied %s", resp.Status)
+	}
+	var out struct {
+		Data []struct {
+			Embedding []float64 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
+		return fmt.Errorf("test embedding: reply holds no embedding")
+	}
+	return nil
 }
 
 // inventory lists the model files on disk across runtimes, for the state file.

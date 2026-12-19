@@ -142,7 +142,8 @@ func TestPlacementEndToEnd(t *testing.T) {
 		held <- body
 	}()
 	waitFor(t, "the held request reaching alpha", func() bool { return fake.InFlight("alpha") == 1 })
-	v3 := setPlacement(model("beta", 9000))
+	// An embedding model comes along; it needs no memory, so beta still fits.
+	v3 := setPlacement(model("beta", 9000), model("embed", 0))
 	waitFor(t, "draining event for alpha", func() bool { return hasEvent(contract.EventDraining, "alpha", 0) })
 	if code, _ := infer(t, mock, nodeID, proxyURL, "alpha"); code != http.StatusServiceUnavailable {
 		t.Fatalf("new alpha request while draining = %d, want 503", code)
@@ -165,6 +166,9 @@ func TestPlacementEndToEnd(t *testing.T) {
 		t.Fatalf("calls = %v, want the held request done before unload alpha", calls)
 	}
 	waitFor(t, "placement_applied for v3", func() bool { return hasEvent(contract.EventPlacementApplied, "", v3) })
+	if findEvent(mock.Events(nodeID), contract.EventReady, "embed") == nil {
+		t.Fatalf("embedding model not ready: %+v", findEvent(mock.Events(nodeID), contract.EventFailed, "embed"))
+	}
 
 	// 4. A restart reloads the last placement from the state file, with
 	// Roundhouse unreachable, and the proxy still accepts valid tokens.
