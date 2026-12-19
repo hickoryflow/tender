@@ -49,6 +49,15 @@ var pins = map[string]map[string]variant{
 			{"llama-b12977-bin-ubuntu-cuda-13.5-x64.tar.gz", "2681e4e0c6ce86cd6ff90130b830a8afbeeb8da66ecb31003c22fd9b3e12b043"},
 			{"cudart-llama-b12977-bin-ubuntu-cuda-13.5-x64.tar.gz", "3be25df1d65371c4d7bba014ed12b8c4f2fcc557c3df2202b781503b6b876ba2"},
 		}},
+		// linux/arm64 CUDA covers the DGX Spark: the build carries sm_121a code
+		// for its GB10 GPU.
+		"linux/arm64/cpu": {"cpu", []archive{
+			{"llama-b12977-bin-ubuntu-arm64.tar.gz", "529eec8ca95e3efda5bfe0adc5d9b14ea034dfeb43d6916028f75e74aa071b8d"},
+		}},
+		"linux/arm64/cuda": {"cuda", []archive{
+			{"llama-b12977-bin-ubuntu-cuda-13.5-arm64.tar.gz", "add44c88a3ba71f6738f7d8532786d1281a93606410e6e1cd53dd219828e0ca1"},
+			{"cudart-llama-b12977-bin-ubuntu-cuda-13.5-arm64.tar.gz", "30ce779518936d77631f76c507dfe944074b3b1e3018e900c4252377e1378853"},
+		}},
 		"darwin/arm64/metal": {"metal", []archive{
 			{"llama-b12977-bin-macos-arm64.tar.gz", "3eca6041c3a4e1a42c56136c34b88c55f5dc52028b8947f3e688548de1d7b1c9"},
 		}},

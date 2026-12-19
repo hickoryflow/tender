@@ -80,7 +80,9 @@ func (a *Adapter) accelerator() string {
 }
 
 // gpuMemoryMB checks the NVIDIA driver and returns the first GPU's total
-// memory. vLLM ships its own CUDA runtime; only the driver is the owner's.
+// memory. vLLM ships its own CUDA runtime; only the driver is the owner's. A
+// GPU that shares system memory, such as the DGX Spark's GB10, has none of its
+// own ("[N/A]"), so its memory is the system's MemTotal.
 func gpuMemoryMB(ctx context.Context) (int64, error) {
 	path := nvidia.SMI()
 	if path == "" {
@@ -91,7 +93,11 @@ func gpuMemoryMB(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("vllm: nvidia-smi cannot talk to the NVIDIA driver; check the driver install: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
-	mb, err := strconv.ParseInt(strings.TrimSpace(first), 10, 64)
+	first = strings.TrimSpace(first)
+	if first == "[N/A]" || first == "[Not Supported]" {
+		return systemMemoryMB()
+	}
+	mb, err := strconv.ParseInt(first, 10, 64)
 	if err != nil || mb <= 0 {
 		return 0, fmt.Errorf("vllm: nvidia-smi reported no GPU memory: %q", out)
 	}
@@ -269,3 +275,22 @@ func (a *Adapter) Health(ctx context.Context, model string) error {
 // Endpoint returns the server's base URL. Requests must name the model as
 // placed, which is the server's --served-model-name.
 func (a *Adapter) Endpoint(model string) (string, bool) { return a.servers.Endpoint(model) }
+
+// systemMemoryMB is MemTotal from /proc/meminfo, the memory a unified-memory
+// GPU shares with the CPU.
+func systemMemoryMB() (int64, error) {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if rest, ok := strings.CutPrefix(line, "MemTotal:"); ok {
+			kb, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(rest), " kB"), 10, 64)
+			if err != nil {
+				return 0, err
+			}
+			return kb >> 10, nil
+		}
+	}
+	return 0, fmt.Errorf("vllm: no MemTotal in /proc/meminfo")
+}

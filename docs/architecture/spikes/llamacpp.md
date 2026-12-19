@@ -10,9 +10,11 @@ The release scheme changed in late 2026. The release GitHub marks latest, `v1.1.
 | --- | --- |
 | Linux x86_64, CPU | `llama-b12977-bin-ubuntu-x64.tar.gz` (24 MB) |
 | Linux x86_64, CUDA | `llama-b12977-bin-ubuntu-cuda-13.5-x64.tar.gz` (234 MB) plus `cudart-llama-b12977-bin-ubuntu-cuda-13.5-x64.tar.gz` (444 MB: `libcudart`, `libcublas`, `libcublasLt`) |
+| Linux arm64, CPU | `llama-b12977-bin-ubuntu-arm64.tar.gz` |
+| Linux arm64, CUDA (DGX Spark) | `llama-b12977-bin-ubuntu-cuda-13.5-arm64.tar.gz` (229 MB) plus `cudart-llama-b12977-bin-ubuntu-cuda-13.5-arm64.tar.gz` (560 MB). Its `libggml-cuda.so` carries `sm_121a` code, the DGX Spark's GB10 |
 | macOS arm64 (Metal) | `llama-b12977-bin-macos-arm64.tar.gz` (17 MB) |
 
-A CUDA 12.8 build also exists for older drivers. Linux arm64 (CPU and CUDA 13.5) is published too but is not pinned yet.
+A CUDA 12.8 build also exists for older drivers.
 
 ## Install is download, verify, untar
 
