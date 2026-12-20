@@ -174,7 +174,8 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 
 // serverArgs is the `vllm serve` command line. It keeps prompts out of logs
 // and off disk: --disable-log-requests and --disable-uvicorn-access-log turn
-// request logging off, and --enable-log-outputs, --kv-offloading-size and
+// request logging off (vLLM 0.35.0 defines only --enable-log-requests, and
+// its parser adds the --disable- form of every --enable- flag), and --enable-log-outputs, --kv-offloading-size and
 // --kv-transfer-config, which log outputs or move KV data out of memory, are
 // never passed.
 func serverArgs(modelDir, model string, port, ctxSize int, gpuUtil string) []string {

@@ -33,7 +33,7 @@ On macOS, a tarball fetched with Go's HTTP client gets no quarantine attribute, 
 
 ```
 llama-server --model <file.gguf> --alias <model> --host 127.0.0.1 --port <port> \
-  --offline --no-ui --no-slots --cache-ram 0 --embeddings \
+  --offline --no-ui --no-slots --cache-ram 0 [--embeddings, embedding models only] \
   --log-verbosity 2 --log-colors off [--ctx-size N]
 ```
 
@@ -74,7 +74,7 @@ In memory:
 
 - `--cache-ram 0` disables the RAM prompt cache that keeps idle slots' prompts. It defaults to 8192 MiB.
 - `--no-slots` turns off `GET /slots`, which shows running requests.
-- `--embeddings` serves `/v1/embeddings`. On b12977 chat still works with it on, so Tender passes it for every model. A chat model answers embeddings with a 400 (pooling type none); an embedding model such as bge-small-en-v1.5 returns vectors.
+- `--embeddings` serves `/v1/embeddings`; an embedding model such as bge-small-en-v1.5 returns vectors. On b12977 chat still answers with it on, but it restricts the server to embeddings: the context computes embedding outputs and each sequence gets one output token per batch, which rules out speculative decoding. Tender passes it only for embedding models; a chat model answers `/v1/embeddings` with "This server does not support embeddings".
 - An embedding input must fit in one physical batch (`--ubatch-size`, 512 by default), or llama-server refuses it. Tender starts embedding models, recognised by a `<arch>.pooling_type` key in the GGUF metadata, with `--batch-size 2048 --ubatch-size 2048`, so nomic-embed-text-v1.5 takes inputs up to 2048 tokens (1957 accepted, 2052 refused). Slots share one KV cache (`kv_unified`), so each slot gets the whole context. Chat models keep 512, because 2048 quadruples the compute buffer.
 - Tender passes no `--parallel`, so b12977 picks its auto default: 4 slots sharing one KV cache of `--ctx-size` tokens (`kv_unified`). Roundhouse's batch queue relies on 4 slots, so recheck this when bumping the pinned build.
 - A client that disconnects stops generation at once, streaming or not: llama-server used no CPU in the 3 s after the disconnect (against 302 ticks per 1.5 s while generating) and served the next request in 0.26 s. The proxy cancels the upstream request when Roundhouse disconnects.

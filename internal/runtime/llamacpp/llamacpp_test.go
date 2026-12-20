@@ -37,7 +37,6 @@ func checkServerFlags(t *testing.T, args, env []string) {
 		{"--log-verbosity", "2"},
 		{"--no-slots"},
 		{"--offline"},
-		{"--embeddings"},
 	} {
 		i := slices.Index(args, want[0])
 		if i < 0 || (len(want) == 2 && (i+1 >= len(args) || args[i+1] != want[1])) {
@@ -60,6 +59,15 @@ func TestServerFlagsKeepPromptsOffDiskAndOutOfLogs(t *testing.T) {
 	t.Setenv("LLAMA_ARG_LOG_VERBOSITY", "5")
 	t.Setenv("HF_TOKEN", "x")
 	checkServerFlags(t, serverArgs("/models/m.gguf", "m", 41001, 4096, false), serverEnv())
+
+	// --embeddings restricts llama-server to embeddings: an embedding model
+	// can't come up without it, and a chat model must not get it.
+	if slices.Contains(serverArgs("/models/m.gguf", "m", 41001, 4096, false), "--embeddings") {
+		t.Error("chat model started with --embeddings")
+	}
+	if !slices.Contains(serverArgs("/models/e.gguf", "e", 41001, 4096, true), "--embeddings") {
+		t.Error("embedding model started without --embeddings")
+	}
 }
 
 const (

@@ -29,7 +29,7 @@ VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 \
   --disable-log-requests --disable-uvicorn-access-log
 ```
 
-- **Request logging off:** `--disable-log-requests` (the default) and `--disable-uvicorn-access-log`. Leave `--enable-log-outputs` unset. A marker string in the test prompt never appeared in the log or anywhere on disk.
+- **Request logging off:** `--disable-log-requests` (the default; vLLM's parser makes it the inverse of `--enable-log-requests`) and `--disable-uvicorn-access-log`. Leave `--enable-log-outputs` unset. A marker string in the test prompt never appeared in the log or anywhere on disk.
 - **On-disk prompt cache:** none by default. Prefix caching is in GPU memory only. KV data is written outside memory only when `--kv-offloading-size` or `--kv-transfer-config` is set, so Tender must never pass them.
 - **Other disk writes:** each launch leaves a 2.5 KB `vllm_dist_*` rendezvous file in `TMPDIR`, which holds no prompt data. Setting `TMPDIR` per model lets Unload delete them.
 - **Offline:** `HF_HUB_OFFLINE=1` with a local path works. A bad path exits with code 1 after about 12 s, before the port opens.

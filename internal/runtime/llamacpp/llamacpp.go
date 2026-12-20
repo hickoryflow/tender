@@ -211,10 +211,11 @@ func (a *Adapter) modelPath(m contract.PlacedModel) (string, error) {
 //   - --slot-save-path, --lookup-cache-dynamic, --log-file and
 //     --log-prompts-dir are never passed, so nothing is written to disk;
 //   - --offline stops llama-server from reaching the network;
-//   - --embeddings serves /v1/embeddings for embedding models. Chat still
-//     works with it on, so it is passed for every model;
-//   - an embedding model must take each input in one physical batch, so it
-//     gets 2048-token batches. Chat models keep the 512 default, because a
+//   - an embedding model gets --embeddings, which serves /v1/embeddings, and
+//     2048-token batches, since it must take each input in one physical batch.
+//     Chat models get neither: --embeddings restricts the server to
+//     embeddings (it computes embedding outputs and allows one output token
+//     per sequence per batch, which speculative decoding needs more of). Chat models keep the 512 default, because a
 //     2048 batch quadruples the compute buffer (315 to 1261 MiB measured on a
 //     0.5B model), which a placement's memory_mb does not allow for.
 func serverArgs(modelPath, model string, port, ctxSize int, embedding bool) []string {
@@ -227,7 +228,6 @@ func serverArgs(modelPath, model string, port, ctxSize int, embedding bool) []st
 		"--no-ui",
 		"--no-slots",
 		"--cache-ram", "0",
-		"--embeddings",
 		"--log-verbosity", "2",
 		"--log-colors", "off",
 	}
@@ -235,7 +235,7 @@ func serverArgs(modelPath, model string, port, ctxSize int, embedding bool) []st
 		args = append(args, "--ctx-size", strconv.Itoa(ctxSize))
 	}
 	if embedding {
-		args = append(args, "--batch-size", "2048", "--ubatch-size", "2048")
+		args = append(args, "--embeddings", "--batch-size", "2048", "--ubatch-size", "2048")
 	}
 	return args
 }
