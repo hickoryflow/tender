@@ -43,6 +43,11 @@ func (s *Servers) Files(model string) (string, error) {
 	return filepath.Join(s.StateDir, strings.ReplaceAll(model, "/", "--")), nil
 }
 
+// LogFile is where the model's server writes its output.
+func (s *Servers) LogFile(model string) string {
+	return filepath.Join(s.StateDir, strings.ReplaceAll(model, "/", "--")+".log")
+}
+
 // Load starts the model's server, or adopts the one a previous Tender left
 // running, and returns once it accepts connections. build returns the process
 // spec for a port; its LogFile and PIDFile are filled in here.

@@ -208,6 +208,9 @@ func (a *Adapter) Unload(ctx context.Context, model string) error {
 // next Tender to adopt.
 func (a *Adapter) Detach() { a.servers.Detach() }
 
+// LogFile is where the model's mlx_lm server writes its output.
+func (a *Adapter) LogFile(model string) string { return a.servers.LogFile(model) }
+
 // Health returns nil when GET /health answers 200. mlx_lm answers 503 once
 // its generation thread has died, such as after a failed model load.
 func (a *Adapter) Health(ctx context.Context, model string) error {

@@ -166,3 +166,26 @@ func availableFromVMStat(vmstat string, total int64) int64 {
 	avail := total - (anon-purgeable+wired+compressed)*page
 	return min(max(avail, 0), total)
 }
+
+// AppleGPUShareMB is how much of an Apple silicon Mac's unified memory the GPU
+// may use, in MB: iogpu.wired_limit_mb when an owner set it, otherwise
+// macOS's default share of totalMB (see gpuShareMB). Roundhouse uses the same.
+func AppleGPUShareMB(totalMB int64) int64 {
+	var limit int64
+	if out, err := exec.Command("sysctl", "-n", "iogpu.wired_limit_mb").Output(); err == nil {
+		limit, _ = strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	}
+	return gpuShareMB(totalMB, limit)
+}
+
+// gpuShareMB is wiredLimitMB when it is set (above 0), otherwise two thirds
+// of totalMB up to 36 GB and three quarters above.
+func gpuShareMB(totalMB, wiredLimitMB int64) int64 {
+	switch {
+	case wiredLimitMB > 0:
+		return wiredLimitMB
+	case totalMB <= 36<<10:
+		return totalMB * 2 / 3
+	}
+	return totalMB * 3 / 4
+}

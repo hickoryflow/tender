@@ -266,6 +266,9 @@ func (a *Adapter) Unload(ctx context.Context, model string) error {
 // next Tender to adopt.
 func (a *Adapter) Detach() { a.servers.Detach() }
 
+// LogFile is where the model's vLLM server writes its output.
+func (a *Adapter) LogFile(model string) string { return a.servers.LogFile(model) }
+
 // Health returns nil when GET /health answers 200; it answers 503 once the
 // engine has died.
 func (a *Adapter) Health(ctx context.Context, model string) error {

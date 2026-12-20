@@ -147,6 +147,14 @@ func New(cfg Config) *Node {
 			}
 			return mem, hw.DiskFreeMB
 		},
+		// On Apple silicon only the GPU's share of unified memory holds
+		// models, however much is free.
+		MemoryCapMB: func() int64 {
+			if hw := cfg.Hardware(); hw.Accelerator == "apple" {
+				return AppleGPUShareMB(hw.MemoryTotalMB)
+			}
+			return 0
+		},
 		DiskLimitMB:   cfg.DiskLimitMB,
 		State:         cfg.State,
 		StateFile:     cfg.StateFile,

@@ -42,3 +42,17 @@ func TestAvailableFromVMStat(t *testing.T) {
 		t.Errorf("1 GB total: available = %d, want 0", got)
 	}
 }
+
+func TestGPUShareMB(t *testing.T) {
+	for _, c := range []struct{ total, limit, want int64 }{
+		{16384, 0, 10922},     // 2/3 of 16 GB
+		{36864, 0, 24576},     // 2/3 at exactly 36 GB
+		{65536, 0, 49152},     // 3/4 of 64 GB
+		{131072, 0, 98304},    // 3/4 of 128 GB
+		{16384, 12288, 12288}, // iogpu.wired_limit_mb set by the owner
+	} {
+		if got := gpuShareMB(c.total, c.limit); got != c.want {
+			t.Errorf("gpuShareMB(%d, %d) = %d, want %d", c.total, c.limit, got, c.want)
+		}
+	}
+}

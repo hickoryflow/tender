@@ -142,8 +142,10 @@ func TestPlacementEndToEnd(t *testing.T) {
 		held <- body
 	}()
 	waitFor(t, "the held request reaching alpha", func() bool { return fake.InFlight("alpha") == 1 })
-	// An embedding model comes along; it needs no memory, so beta still fits.
-	v3 := setPlacement(model("beta", 9000), model("embed", 0))
+	// An embedding model comes along. Its 10 MB file needs 11 MB of memory
+	// even though its memory figure is 0, so with beta at 8989 MB the two
+	// fill the 9000 MB exactly.
+	v3 := setPlacement(model("beta", 8989), model("embed", 0))
 	waitFor(t, "draining event for alpha", func() bool { return hasEvent(contract.EventDraining, "alpha", 0) })
 	if code, _ := infer(t, mock, nodeID, proxyURL, "alpha"); code != http.StatusServiceUnavailable {
 		t.Fatalf("new alpha request while draining = %d, want 503", code)

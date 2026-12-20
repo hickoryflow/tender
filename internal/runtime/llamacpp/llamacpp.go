@@ -424,6 +424,11 @@ func (a *Adapter) Health(ctx context.Context, model string) error {
 	return nil
 }
 
+// LogFile is where llama-server for model writes its output.
+func (a *Adapter) LogFile(model string) string {
+	return filepath.Join(a.cfg.StateDir, "llamacpp", strings.ReplaceAll(model, "/", "--")+".log")
+}
+
 // Embedding reports whether the loaded model is an embedding model, which
 // serves /v1/embeddings and cannot generate text.
 func (a *Adapter) Embedding(model string) bool {

@@ -15,8 +15,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -44,6 +46,10 @@ type Config struct {
 	Report func(contract.Event)
 	// Resources reports free memory and free disk space, in MB, for the fit check.
 	Resources func() (memFreeMB, diskFreeMB int64)
+	// MemoryCapMB, when set and above 0, is the most memory all loaded models
+	// may use together, such as the GPU-usable share of unified memory on
+	// Apple silicon. The fit check then uses it instead of free memory.
+	MemoryCapMB func() int64
 	// DiskLimitMB caps the total size of model files; 0 means no cap.
 	DiskLimitMB int64
 	// State is the loaded state file; the loop updates its Placement and
@@ -351,9 +357,24 @@ func same(a, b contract.PlacedModel) bool {
 		strings.EqualFold(a.SHA256, b.SHA256) && a.Context == b.Context
 }
 
+func (l *Loop) memoryCap() int64 {
+	if l.cfg.MemoryCapMB == nil {
+		return 0
+	}
+	return l.cfg.MemoryCapMB()
+}
+
+// memNeedMB is the memory a model needs: its MemoryMB, but never less than its
+// weights plus 10%, since a model whose files can't fit in memory can't load
+// whatever memory figure it was given.
+func memNeedMB(m contract.PlacedModel) int64 {
+	return max(m.MemoryMB, m.SizeMB+m.SizeMB/10)
+}
+
 // fit returns why the additions do not fit, or "" when they do. Memory that
-// removed models hold counts as free, since they are unloaded first. Removed
-// models' files stay on disk.
+// removed models hold counts as free, since they are unloaded first. With a
+// MemoryCapMB, the additions must fit in the cap less what the models that
+// stay loaded need. Removed models' files stay on disk.
 func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []string, cur map[string]model) string {
 	if len(add) == 0 {
 		return ""
@@ -364,17 +385,30 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 		}
 	}
 	memFree, diskFree := l.cfg.Resources()
-	var needMem, freed int64
+	var needMem int64
 	for _, m := range add {
-		needMem += m.MemoryMB
+		needMem += memNeedMB(m)
 	}
-	for _, name := range remove {
-		if cur[name].state != contract.StateFailed {
-			freed += cur[name].spec.MemoryMB
+	if limit := l.memoryCap(); limit > 0 {
+		var kept int64
+		for name, c := range cur {
+			if c.state != contract.StateFailed && !slices.Contains(remove, name) {
+				kept += memNeedMB(c.spec)
+			}
 		}
-	}
-	if needMem > memFree+freed {
-		return fmt.Sprintf("needs %d MB of memory; %d MB is free and %d MB would be freed", needMem, memFree, freed)
+		if needMem > limit-kept {
+			return fmt.Sprintf("needs %d MB of memory; the GPU can use %d MB, and models that stay loaded need %d MB of it", needMem, limit, kept)
+		}
+	} else {
+		var freed int64
+		for _, name := range remove {
+			if cur[name].state != contract.StateFailed {
+				freed += memNeedMB(cur[name].spec)
+			}
+		}
+		if needMem > memFree+freed {
+			return fmt.Sprintf("needs %d MB of memory; %d MB is free and %d MB would be freed", needMem, memFree, freed)
+		}
 	}
 	var needDisk, usedDisk int64
 	files := map[string]runtime.ModelFile{}
@@ -509,16 +543,17 @@ func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
 		}
 	}
 
+	logPath, logStart := runtimeLog(ad, m.Model)
 	if err := ad.Load(ctx, m); err != nil {
 		return fmt.Errorf("loading: %w", err)
 	}
 	l.report(contract.Event{Type: contract.EventLoaded, Model: m.Model, Runtime: m.Runtime})
 	if err := l.waitHealthy(ctx, ad, m.Model); err != nil {
-		return err
+		return withLogTail(err, logPath, logStart)
 	}
 	tps, err := l.testPrompt(ctx, ad, m.Model)
 	if err != nil {
-		return err
+		return withLogTail(err, logPath, logStart)
 	}
 	l.mu.Lock()
 	mm := l.models[m.Model]
@@ -607,6 +642,11 @@ func (l *Loop) testPrompt(ctx context.Context, ad runtime.Adapter, name string) 
 	}
 	err = json.NewDecoder(resp.Body).Decode(&out)
 	elapsed := time.Since(start)
+	if resp.StatusCode == http.StatusNotFound && ad.Name() == contract.MLX {
+		// mlx_lm.server loads the model on the first request and answers 404
+		// when it can't.
+		return 0, fmt.Errorf("test prompt: mlx_lm could not load the model (404 on /v1/chat/completions)")
+	}
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("test prompt: runtime replied %s", resp.Status)
 	}
@@ -669,4 +709,59 @@ func (l *Loop) inventory(ctx context.Context) []state.Model {
 func (l *Loop) report(e contract.Event) {
 	e.At = time.Now().UTC()
 	l.cfg.Report(e)
+}
+
+// runtimeLog returns the adapter's log file for model and its current size,
+// so a failure reports only what this load wrote. path is "" when the adapter
+// has no log file.
+func runtimeLog(ad runtime.Adapter, model string) (path string, start int64) {
+	lf, ok := ad.(interface{ LogFile(model string) string })
+	if !ok {
+		return "", 0
+	}
+	path = lf.LogFile(model)
+	if fi, err := os.Stat(path); err == nil {
+		start = fi.Size()
+	}
+	return path, start
+}
+
+// withLogTail adds the last lines the runtime wrote since start to err, so a
+// failure says why. Only output from this load is read: the runtime has had
+// no traffic but Tender's fixed test request, so no prompt or reply content.
+func withLogTail(err error, path string, start int64) error {
+	if path == "" {
+		return err
+	}
+	f, ferr := os.Open(path)
+	if ferr != nil {
+		return err
+	}
+	defer f.Close()
+	if fi, serr := f.Stat(); serr == nil && fi.Size() < start {
+		start = 0 // the log was replaced
+	}
+	if fi, serr := f.Stat(); serr == nil && fi.Size()-start > 64<<10 {
+		start = fi.Size() - 64<<10
+	}
+	b, rerr := io.ReadAll(io.NewSectionReader(f, start, 64<<10))
+	if rerr != nil {
+		return err
+	}
+	var lines []string
+	for _, line := range strings.Split(string(b), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	lines = lines[max(len(lines)-8, 0):]
+	if len(lines) == 0 {
+		return err
+	}
+	for i, line := range lines {
+		if r := []rune(line); len(r) > 200 {
+			lines[i] = string(r[:200]) + "…"
+		}
+	}
+	return fmt.Errorf("%w; runtime log: %s", err, strings.Join(lines, " | "))
 }
