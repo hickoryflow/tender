@@ -16,63 +16,72 @@ import (
 func TestFitMemory(t *testing.T) {
 	fake := runtimetest.New(contract.MLX)
 	defer fake.Close()
-	var capMB int64
+	var res Resources
 	l := New(Config{
-		Adapters:    []runtime.Adapter{fake},
-		Resources:   func() (int64, int64) { return 14000, 1 << 20 },
-		MemoryCapMB: func() int64 { return capMB },
-		State:       &state.State{},
+		Adapters:  []runtime.Adapter{fake},
+		Resources: func() Resources { r := res; r.DiskFreeMB = 1 << 20; return r },
+		State:     &state.State{},
 	})
 	pm := func(name string, memMB, sizeMB int64) contract.PlacedModel {
 		return contract.PlacedModel{Model: name, Runtime: contract.MLX, MemoryMB: memMB, SizeMB: sizeMB}
 	}
-	var reserve int64
-	fits := func(add []contract.PlacedModel, remove []string, cur map[string]model) bool {
-		return l.fit(context.Background(), add, remove, cur, reserve) == ""
+	add := func(m ...contract.PlacedModel) []contract.PlacedModel { return m }
+	loaded := map[string]model{"old": {spec: pm("old", 10000, 0), state: contract.StateReady}}
+	for _, c := range []struct {
+		name    string
+		res     Resources
+		reserve int64
+		add     []contract.PlacedModel
+		remove  []string
+		cur     map[string]model
+		fits    bool
+	}{
+		// The incident: a typed 8000 MB for 18434 MB of weights needs 20277 MB.
+		{"weights over free", Resources{MemTotalMB: 16384, MemFreeMB: 14000}, 0, add(pm("qwen", 8000, 18434)), nil, nil, false},
+		{"weights fit", Resources{MemTotalMB: 16384, MemFreeMB: 14000}, 0, add(pm("qwen", 8000, 12000)), nil, nil, true},
+
+		// 32 GB with an 8 GB reserve: models may use 24000 MB in all. A game
+		// already holds 10000 MB, so 22000 MB is free: 22000 fits (taking the
+		// reserve off free memory would allow only 14000), 22001 does not.
+		{"reserve off total", Resources{MemTotalMB: 32000, MemFreeMB: 22000}, 8000, add(pm("a", 22000, 0)), nil, nil, true},
+		{"free memory still checked", Resources{MemTotalMB: 32000, MemFreeMB: 22000}, 8000, add(pm("a", 22001, 0)), nil, nil, false},
+		// 10000 MB loaded plus 14001 MB is over the 24000 MB budget; 14000 is not.
+		{"budget counts loaded models", Resources{MemTotalMB: 32000, MemFreeMB: 20000}, 8000, add(pm("a", 14001, 0)), nil, loaded, false},
+		{"budget exactly met", Resources{MemTotalMB: 32000, MemFreeMB: 20000}, 8000, add(pm("a", 14000, 0)), nil, loaded, true},
+		// Removing the loaded model frees its 10000 MB for both checks.
+		{"removed model frees memory", Resources{MemTotalMB: 32000, MemFreeMB: 12000}, 8000, add(pm("a", 22000, 0)), []string{"old"}, loaded, true},
+
+		// A 24 GB NVIDIA card with a game holding 18000 MB of it: plenty of free
+		// system memory doesn't help a 10000 MB model.
+		{"discrete GPU full", Resources{MemTotalMB: 64000, MemFreeMB: 60000, GPUTotalMB: 24000, GPUFreeMB: 6000}, 0, add(pm("a", 10000, 0)), nil, nil, false},
+		{"discrete GPU free", Resources{MemTotalMB: 64000, MemFreeMB: 60000, GPUTotalMB: 24000, GPUFreeMB: 12000}, 0, add(pm("a", 10000, 0)), nil, nil, true},
+		// The reserve comes off the card: 24000 - 4000 leaves 20000 MB.
+		{"discrete GPU reserve", Resources{MemTotalMB: 64000, MemFreeMB: 60000, GPUTotalMB: 24000, GPUFreeMB: 24000}, 4000, add(pm("a", 20001, 0)), nil, nil, false},
+
+		// A 16 GB Mac: the GPU may use 10922 MB. A 4000 MB reserve leaves
+		// 12384 MB, more than the share, so the share still decides; an 8000 MB
+		// reserve leaves 8384 MB.
+		{"mac share", Resources{MemTotalMB: 16384, MemFreeMB: 14000, GPUShareMB: 10922}, 4000, add(pm("a", 10922, 0)), nil, nil, true},
+		{"mac over share", Resources{MemTotalMB: 16384, MemFreeMB: 14000, GPUShareMB: 10922}, 4000, add(pm("a", 10923, 0)), nil, nil, false},
+		{"mac big reserve", Resources{MemTotalMB: 16384, MemFreeMB: 14000, GPUShareMB: 10922}, 8000, add(pm("a", 8385, 0)), nil, nil, false},
+		// An app holding memory leaves 6000 MB available: 8000 MB doesn't fit
+		// though the share allows it.
+		{"mac app open", Resources{MemTotalMB: 16384, MemFreeMB: 6000, GPUShareMB: 10922}, 0, add(pm("a", 8000, 0)), nil, nil, false},
+	} {
+		res = c.res
+		reason, about := l.fit(context.Background(), c.add, c.remove, c.cur, c.reserve)
+		if (reason == "") != c.fits {
+			t.Errorf("%s: fits = %v (%q), want %v", c.name, reason == "", reason, c.fits)
+		}
+		if !c.fits && about != c.add[0].Model {
+			t.Errorf("%s: refusal names model %q, want %q", c.name, about, c.add[0].Model)
+		}
 	}
 
-	// The incident: a typed 8000 MB for 18434 MB of weights needs 20277 MB,
-	// more than the 14000 MB free, so it is refused before downloading.
-	if fits([]contract.PlacedModel{pm("qwen", 8000, 18434)}, nil, nil) {
-		t.Error("18 GB of weights fit in 14 GB free")
-	}
-	// Weights of 12000 MB need 13200 MB, which fits.
-	if !fits([]contract.PlacedModel{pm("small", 8000, 12000)}, nil, nil) {
-		t.Error("12 GB of weights did not fit in 14 GB free")
-	}
-
-	// A 2000 MB reserve leaves 12000 of the 14000 MB free: 13200 MB no longer
-	// fits, 11000 MB does.
-	reserve = 2000
-	if fits([]contract.PlacedModel{pm("small", 8000, 12000)}, nil, nil) {
-		t.Error("13200 MB fit in 14000 MB free with 2000 MB reserved")
-	}
-	if !fits([]contract.PlacedModel{pm("small", 11000, 0)}, nil, nil) {
-		t.Error("11000 MB did not fit in 14000 MB free with 2000 MB reserved")
-	}
-	reserve = 0
-
-	// Apple silicon, 16 GB: the GPU may use 10922 MB whatever is free. A model
-	// that stays loaded holds 4000 MB of it, so 7000 MB more does not fit,
-	// but does once that model is removed.
-	capMB = 10922
-	cur := map[string]model{"old": {spec: pm("old", 4000, 0), state: contract.StateReady}}
-	if fits([]contract.PlacedModel{pm("new", 7000, 0)}, nil, cur) {
-		t.Error("7000 MB fit beside 4000 MB in a 10922 MB GPU share")
-	}
-	if !fits([]contract.PlacedModel{pm("new", 7000, 0)}, []string{"old"}, cur) {
-		t.Error("7000 MB did not fit in a 10922 MB GPU share with the old model removed")
-	}
-	if fits([]contract.PlacedModel{pm("big", 11000, 0)}, nil, nil) {
-		t.Error("11000 MB fit in a 10922 MB GPU share because 14000 MB is free")
-	}
-	// The reserve comes off the GPU share: 10922 - 1000 leaves 9922 MB.
-	reserve = 1000
-	if fits([]contract.PlacedModel{pm("new", 10000, 0)}, nil, nil) {
-		t.Error("10000 MB fit in a 10922 MB GPU share with 1000 MB reserved")
-	}
-	if !fits([]contract.PlacedModel{pm("new", 9922, 0)}, nil, nil) {
-		t.Error("9922 MB did not fit in a 10922 MB GPU share with 1000 MB reserved")
+	// A refusal of two additions together is about neither.
+	res = Resources{MemTotalMB: 16384, MemFreeMB: 14000}
+	if reason, about := l.fit(context.Background(), add(pm("a", 8000, 0), pm("b", 8000, 0)), nil, nil, 0); reason == "" || about != "" {
+		t.Errorf("two models: reason %q, about %q; want a refusal about no one model", reason, about)
 	}
 }
 

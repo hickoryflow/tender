@@ -665,7 +665,6 @@ func run(args []string) error {
 		TenderVersion: version,
 		Listen:        cfg.Listen,
 		Hardware:      func() contract.Hardware { return node.ReadHardware(cfg.ModelDir) },
-		GPUFreeMB:     func() int64 { _, free := node.NvidiaMemory(); return free },
 		DiskLimitMB:   cfg.DiskLimitGB * 1024,
 		Logger:        logger,
 	}

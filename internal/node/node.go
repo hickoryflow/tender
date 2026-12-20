@@ -69,11 +69,7 @@ type Config struct {
 	ControlSocket string
 
 	// Hardware reports the machine; it also feeds the placement fit check.
-	Hardware func() contract.Hardware
-	// GPUFreeMB, when set, reports free memory on discrete GPUs, which the fit
-	// check adds to free system memory. Apple silicon has none: its unified
-	// memory is the system memory Hardware reports.
-	GPUFreeMB   func() int64
+	Hardware    func() contract.Hardware
 	DiskLimitMB int64
 
 	// Updater, when set, applies the Tender updates heartbeat replies ask for.
@@ -139,21 +135,19 @@ func New(cfg Config) *Node {
 		Adapters: cfg.Adapters,
 		Drainer:  proxyDrainer{n},
 		Report:   n.report,
-		Resources: func() (int64, int64) {
+		Resources: func() placement.Resources {
 			hw := cfg.Hardware()
-			mem := hw.MemoryFreeMB
-			if cfg.GPUFreeMB != nil {
-				mem += cfg.GPUFreeMB()
+			r := placement.Resources{
+				MemTotalMB: hw.MemoryTotalMB, MemFreeMB: hw.MemoryFreeMB,
+				GPUTotalMB: hw.GPUMemoryTotalMB, GPUFreeMB: hw.GPUMemoryFreeMB,
+				DiskFreeMB: hw.DiskFreeMB,
 			}
-			return mem, hw.DiskFreeMB
-		},
-		// On Apple silicon only the GPU's share of unified memory holds
-		// models, however much is free.
-		MemoryCapMB: func() int64 {
-			if hw := cfg.Hardware(); hw.Accelerator == "apple" {
-				return AppleGPUShareMB(hw.MemoryTotalMB)
+			// On Apple silicon only the GPU's share of unified memory
+			// holds models.
+			if hw.Accelerator == "apple" {
+				r.GPUShareMB = AppleGPUShareMB(hw.MemoryTotalMB)
 			}
-			return 0
+			return r
 		},
 		DiskLimitMB:   cfg.DiskLimitMB,
 		State:         cfg.State,

@@ -124,7 +124,7 @@ func TestPlacementEndToEnd(t *testing.T) {
 	// node has 8000 MB free; alpha's 1000 MB would be freed, so 9000 MB fits
 	// and 9001 MB does not.
 	v2 := setPlacement(model("huge", 9001))
-	waitFor(t, "placement_rejected for v2", func() bool { return hasEvent(contract.EventPlacementRejected, "", v2) })
+	waitFor(t, "placement_rejected for v2", func() bool { return hasEvent(contract.EventPlacementRejected, "huge", v2) })
 	if slices.Contains(fake.Calls(), "download huge") || slices.Contains(fake.Calls(), "unload alpha") {
 		t.Fatalf("rejected placement changed the node: %v", fake.Calls())
 	}

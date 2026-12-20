@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.9.0
+  version: 1.9.1
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -272,7 +272,7 @@ components:
         models:
           type: array
           items: {$ref: '#/components/schemas/PlacedModel'}
-        reserve_mb: {type: integer, minimum: 0, default: 0, description: "Memory in MB the node keeps free for other work on the machine, set per node by an admin. Contract 1.9.0 and later. The node's fit check takes it off the memory models may use: the GPU's share of unified memory on Apple silicon, free system plus NVIDIA GPU memory otherwise, so at least this much stays free after the placement loads. Absent means 0"}
+        reserve_mb: {type: integer, minimum: 0, default: 0, description: "Memory in MB kept for other work on the machine, set per node by an admin. Contract 1.9.0 and later; its meaning is 1.9.1's. It comes off the machine's total model memory, not off free memory: loaded models together may use at most the GPU memory of a discrete NVIDIA card, or system memory otherwise, less reserve_mb, and on Apple silicon no more than the GPU's share of unified memory. Separately, every placement must fit in what is free now (on the card, with a discrete one) plus what removed models free, without the reserve. Absent means 0"}
     PlacedModel:
       type: object
       required: [model, runtime, runtime_version, source, sha256, context, memory_mb]

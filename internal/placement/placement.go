@@ -44,12 +44,8 @@ type Config struct {
 	Drainer  Drainer
 	// Report receives each event. It must not block.
 	Report func(contract.Event)
-	// Resources reports free memory and free disk space, in MB, for the fit check.
-	Resources func() (memFreeMB, diskFreeMB int64)
-	// MemoryCapMB, when set and above 0, is the most memory all loaded models
-	// may use together, such as the GPU-usable share of unified memory on
-	// Apple silicon. The fit check then uses it instead of free memory.
-	MemoryCapMB func() int64
+	// Resources reports the machine's memory and disk for the fit check.
+	Resources func() Resources
 	// DiskLimitMB caps the total size of model files; 0 means no cap.
 	DiskLimitMB int64
 	// State is the loaded state file; the loop updates its Placement and
@@ -65,6 +61,14 @@ type Config struct {
 	// HTTP sends the test prompt. Default: a client with a 2-minute timeout.
 	HTTP   *http.Client
 	Logger *slog.Logger
+}
+
+// Resources is what the fit check knows about the machine, in MB.
+type Resources struct {
+	MemTotalMB, MemFreeMB int64 // system memory; also the GPU's on Apple silicon and the DGX Spark
+	GPUTotalMB, GPUFreeMB int64 // memory on discrete NVIDIA GPUs; 0 without one
+	GPUShareMB            int64 // Apple silicon: how much unified memory the GPU may use; 0 elsewhere
+	DiskFreeMB            int64
 }
 
 // Loop reconciles the node. Apply, Restore and UnloadAll run one at a time;
@@ -315,9 +319,9 @@ func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) erro
 	slices.Sort(remove)
 
 	if check {
-		if reason := l.fit(ctx, add, remove, cur, p.ReserveMB); reason != "" {
-			l.cfg.Logger.Warn("placement: rejected", "version", p.Version, "reason", reason)
-			l.report(contract.Event{Type: contract.EventPlacementRejected, PlacementVersion: p.Version, Detail: reason})
+		if reason, about := l.fit(ctx, add, remove, cur, p.ReserveMB); reason != "" {
+			l.cfg.Logger.Warn("placement: rejected", "version", p.Version, "reason", reason, "model", about)
+			l.report(contract.Event{Type: contract.EventPlacementRejected, PlacementVersion: p.Version, Model: about, Detail: reason})
 			l.mu.Lock()
 			l.handled = p.Version
 			l.mu.Unlock()
@@ -357,13 +361,6 @@ func same(a, b contract.PlacedModel) bool {
 		strings.EqualFold(a.SHA256, b.SHA256) && a.Context == b.Context
 }
 
-func (l *Loop) memoryCap() int64 {
-	if l.cfg.MemoryCapMB == nil {
-		return 0
-	}
-	return l.cfg.MemoryCapMB()
-}
-
 // memNeedMB is the memory a model needs: its MemoryMB, but never less than its
 // weights plus 10%, since a model whose files can't fit in memory can't load
 // whatever memory figure it was given.
@@ -371,45 +368,58 @@ func memNeedMB(m contract.PlacedModel) int64 {
 	return max(m.MemoryMB, m.SizeMB+m.SizeMB/10)
 }
 
-// fit returns why the additions do not fit, or "" when they do. Memory that
-// removed models hold counts as free, since they are unloaded first. With a
-// MemoryCapMB, the additions must fit in the cap less what the models that
-// stay loaded need. reserveMB, which the admin keeps for other work, comes off
-// either figure. Removed models' files stay on disk.
-func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []string, cur map[string]model, reserveMB int64) string {
+// fit returns why the additions do not fit, and the model it is about when it
+// is about one, or "" when they fit. Memory is checked twice:
+//
+//   - Models together may use at most a budget: the machine's model memory
+//     (discrete GPU memory on an NVIDIA card, otherwise system memory, and on
+//     Apple silicon no more than the GPU's share) less reserveMB, which the
+//     admin keeps for other work.
+//   - The additions must fit in what is free now (on the GPU with a discrete
+//     card), plus what removed models free, so a load never runs into
+//     memory other programs hold.
+//
+// Removed models' files stay on disk.
+func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []string, cur map[string]model, reserveMB int64) (reason, about string) {
 	if len(add) == 0 {
-		return ""
+		return "", ""
 	}
 	for _, m := range add {
 		if l.adapters[m.Runtime] == nil {
-			return fmt.Sprintf("model %s needs runtime %s, which this node does not support", m.Model, m.Runtime)
+			return fmt.Sprintf("model %s needs runtime %s, which this node does not support", m.Model, m.Runtime), m.Model
 		}
 	}
-	memFree, diskFree := l.cfg.Resources()
-	var needMem int64
+	if len(add) == 1 {
+		about = add[0].Model
+	}
+	res := l.cfg.Resources()
+	var needMem, kept, freed int64
 	for _, m := range add {
 		needMem += memNeedMB(m)
 	}
-	if limit := l.memoryCap(); limit > 0 {
-		var kept int64
-		for name, c := range cur {
-			if c.state != contract.StateFailed && !slices.Contains(remove, name) {
-				kept += memNeedMB(c.spec)
-			}
+	for name, c := range cur {
+		switch {
+		case c.state == contract.StateFailed:
+		case slices.Contains(remove, name):
+			freed += memNeedMB(c.spec)
+		default:
+			kept += memNeedMB(c.spec)
 		}
-		if needMem > limit-kept-reserveMB {
-			return fmt.Sprintf("needs %d MB of memory; the GPU can use %d MB, models that stay loaded need %d MB of it and %d MB is reserved", needMem, limit, kept, reserveMB)
-		}
-	} else {
-		var freed int64
-		for _, name := range remove {
-			if cur[name].state != contract.StateFailed {
-				freed += memNeedMB(cur[name].spec)
-			}
-		}
-		if needMem > memFree+freed-reserveMB {
-			return fmt.Sprintf("needs %d MB of memory; %d MB is free, %d MB would be freed and %d MB is reserved", needMem, memFree, freed, reserveMB)
-		}
+	}
+	total, free, what := res.MemTotalMB, res.MemFreeMB, "system memory"
+	if res.GPUTotalMB > 0 {
+		total, free, what = res.GPUTotalMB, res.GPUFreeMB, "GPU memory"
+	}
+	budget := total - reserveMB
+	if res.GPUShareMB > 0 {
+		// The reserve comes off all memory; the GPU's share caps what is left.
+		budget = min(res.GPUShareMB, budget)
+	}
+	if kept+needMem > budget {
+		return fmt.Sprintf("needs %d MB of memory; models may use %d MB (%d MB of %s less %d MB reserved, at most %d MB for the GPU), and models that stay loaded need %d MB of it", needMem, max(budget, 0), total, what, reserveMB, max(res.GPUShareMB, budget), kept), about
+	}
+	if needMem > free+freed {
+		return fmt.Sprintf("needs %d MB of memory; %d MB of %s is free now and %d MB would be freed", needMem, free, what, freed), about
 	}
 	var needDisk, usedDisk int64
 	files := map[string]runtime.ModelFile{}
@@ -425,13 +435,13 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 			needDisk += m.SizeMB
 		}
 	}
-	if needDisk > diskFree {
-		return fmt.Sprintf("needs %d MB of disk for downloads; %d MB is free", needDisk, diskFree)
+	if needDisk > res.DiskFreeMB {
+		return fmt.Sprintf("needs %d MB of disk for downloads; %d MB is free", needDisk, res.DiskFreeMB), about
 	}
 	if l.cfg.DiskLimitMB > 0 && usedDisk+needDisk > l.cfg.DiskLimitMB {
-		return fmt.Sprintf("needs %d MB of disk for downloads; models already use %d MB of the %d MB limit", needDisk, usedDisk, l.cfg.DiskLimitMB)
+		return fmt.Sprintf("needs %d MB of disk for downloads; models already use %d MB of the %d MB limit", needDisk, usedDisk, l.cfg.DiskLimitMB), about
 	}
-	return ""
+	return "", ""
 }
 
 // remove drains a model, waits up to DrainTimeout for its running requests,
