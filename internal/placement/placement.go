@@ -315,7 +315,7 @@ func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) erro
 	slices.Sort(remove)
 
 	if check {
-		if reason := l.fit(ctx, add, remove, cur); reason != "" {
+		if reason := l.fit(ctx, add, remove, cur, p.ReserveMB); reason != "" {
 			l.cfg.Logger.Warn("placement: rejected", "version", p.Version, "reason", reason)
 			l.report(contract.Event{Type: contract.EventPlacementRejected, PlacementVersion: p.Version, Detail: reason})
 			l.mu.Lock()
@@ -374,8 +374,9 @@ func memNeedMB(m contract.PlacedModel) int64 {
 // fit returns why the additions do not fit, or "" when they do. Memory that
 // removed models hold counts as free, since they are unloaded first. With a
 // MemoryCapMB, the additions must fit in the cap less what the models that
-// stay loaded need. Removed models' files stay on disk.
-func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []string, cur map[string]model) string {
+// stay loaded need. reserveMB, which the admin keeps for other work, comes off
+// either figure. Removed models' files stay on disk.
+func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []string, cur map[string]model, reserveMB int64) string {
 	if len(add) == 0 {
 		return ""
 	}
@@ -396,8 +397,8 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 				kept += memNeedMB(c.spec)
 			}
 		}
-		if needMem > limit-kept {
-			return fmt.Sprintf("needs %d MB of memory; the GPU can use %d MB, and models that stay loaded need %d MB of it", needMem, limit, kept)
+		if needMem > limit-kept-reserveMB {
+			return fmt.Sprintf("needs %d MB of memory; the GPU can use %d MB, models that stay loaded need %d MB of it and %d MB is reserved", needMem, limit, kept, reserveMB)
 		}
 	} else {
 		var freed int64
@@ -406,8 +407,8 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 				freed += memNeedMB(cur[name].spec)
 			}
 		}
-		if needMem > memFree+freed {
-			return fmt.Sprintf("needs %d MB of memory; %d MB is free and %d MB would be freed", needMem, memFree, freed)
+		if needMem > memFree+freed-reserveMB {
+			return fmt.Sprintf("needs %d MB of memory; %d MB is free, %d MB would be freed and %d MB is reserved", needMem, memFree, freed, reserveMB)
 		}
 	}
 	var needDisk, usedDisk int64

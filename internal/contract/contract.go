@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.8.0"
+const ContractVersion = "1.9.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -98,8 +98,9 @@ type TenderUpdate struct {
 }
 
 type Placement struct {
-	Version int64         `json:"version"`
-	Models  []PlacedModel `json:"models"`
+	Version   int64         `json:"version"`
+	Models    []PlacedModel `json:"models"`
+	ReserveMB int64         `json:"reserve_mb,omitempty"`
 }
 
 type PlacedModel struct {

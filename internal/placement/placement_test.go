@@ -26,8 +26,9 @@ func TestFitMemory(t *testing.T) {
 	pm := func(name string, memMB, sizeMB int64) contract.PlacedModel {
 		return contract.PlacedModel{Model: name, Runtime: contract.MLX, MemoryMB: memMB, SizeMB: sizeMB}
 	}
+	var reserve int64
 	fits := func(add []contract.PlacedModel, remove []string, cur map[string]model) bool {
-		return l.fit(context.Background(), add, remove, cur) == ""
+		return l.fit(context.Background(), add, remove, cur, reserve) == ""
 	}
 
 	// The incident: a typed 8000 MB for 18434 MB of weights needs 20277 MB,
@@ -39,6 +40,17 @@ func TestFitMemory(t *testing.T) {
 	if !fits([]contract.PlacedModel{pm("small", 8000, 12000)}, nil, nil) {
 		t.Error("12 GB of weights did not fit in 14 GB free")
 	}
+
+	// A 2000 MB reserve leaves 12000 of the 14000 MB free: 13200 MB no longer
+	// fits, 11000 MB does.
+	reserve = 2000
+	if fits([]contract.PlacedModel{pm("small", 8000, 12000)}, nil, nil) {
+		t.Error("13200 MB fit in 14000 MB free with 2000 MB reserved")
+	}
+	if !fits([]contract.PlacedModel{pm("small", 11000, 0)}, nil, nil) {
+		t.Error("11000 MB did not fit in 14000 MB free with 2000 MB reserved")
+	}
+	reserve = 0
 
 	// Apple silicon, 16 GB: the GPU may use 10922 MB whatever is free. A model
 	// that stays loaded holds 4000 MB of it, so 7000 MB more does not fit,
@@ -53,6 +65,14 @@ func TestFitMemory(t *testing.T) {
 	}
 	if fits([]contract.PlacedModel{pm("big", 11000, 0)}, nil, nil) {
 		t.Error("11000 MB fit in a 10922 MB GPU share because 14000 MB is free")
+	}
+	// The reserve comes off the GPU share: 10922 - 1000 leaves 9922 MB.
+	reserve = 1000
+	if fits([]contract.PlacedModel{pm("new", 10000, 0)}, nil, nil) {
+		t.Error("10000 MB fit in a 10922 MB GPU share with 1000 MB reserved")
+	}
+	if !fits([]contract.PlacedModel{pm("new", 9922, 0)}, nil, nil) {
+		t.Error("9922 MB did not fit in a 10922 MB GPU share with 1000 MB reserved")
 	}
 }
 
