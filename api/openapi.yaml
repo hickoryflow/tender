@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.10.0
+  version: 1.11.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -320,6 +320,7 @@ components:
         size_mb: {type: integer, minimum: 0}
         context: {type: integer, minimum: 0}
         memory_mb: {type: integer, minimum: 0}
+        reasoning_parser: {type: string, pattern: '^[a-z0-9_]+$', description: "Contract 1.11.0 and later, vllm models only: the vLLM reasoning parser for this model, passed as --reasoning-parser so thinking arrives in delta.reasoning instead of inline in content, such as qwen3 for Qwen3. It must be a name the placed runtime_version of vLLM registers; any other name rejects the placement with placement_rejected, so vLLM never fails to start on it. A change reloads the model. Absent means no parser. Other runtimes ignore it"}
     Event:
       type: object
       required: [type, at]

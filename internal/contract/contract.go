@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.10.0"
+const ContractVersion = "1.11.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -128,6 +128,8 @@ type PlacedModel struct {
 	SizeMB         int64            `json:"size_mb,omitempty"`
 	Context        int              `json:"context"`
 	MemoryMB       int64            `json:"memory_mb"`
+	// ReasoningParser is vLLM's --reasoning-parser, for vllm models only.
+	ReasoningParser string `json:"reasoning_parser,omitempty"`
 }
 
 // RuntimeArchive is one upstream runtime archive in Roundhouse's cache.

@@ -359,7 +359,8 @@ func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) erro
 // Source is a short-lived link that changes on every fetch, so it is ignored.
 func same(a, b contract.PlacedModel) bool {
 	return a.Runtime == b.Runtime && a.RuntimeVersion == b.RuntimeVersion &&
-		strings.EqualFold(a.SHA256, b.SHA256) && a.Context == b.Context
+		strings.EqualFold(a.SHA256, b.SHA256) && a.Context == b.Context &&
+		a.ReasoningParser == b.ReasoningParser
 }
 
 // memNeedMB is the memory a model needs: its MemoryMB, but never less than its
@@ -388,6 +389,13 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 	for _, m := range add {
 		if l.adapters[m.Runtime] == nil {
 			return fmt.Sprintf("model %s needs runtime %s, which this node does not support", m.Model, m.Runtime), m.Model
+		}
+		if c, ok := l.adapters[m.Runtime].(interface {
+			CheckModel(contract.PlacedModel) error
+		}); ok {
+			if err := c.CheckModel(m); err != nil {
+				return err.Error(), m.Model
+			}
 		}
 	}
 	if len(add) == 1 {

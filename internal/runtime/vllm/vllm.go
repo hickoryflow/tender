@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -175,10 +176,10 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 // serverArgs is the `vllm serve` command line. It keeps prompts out of logs
 // and off disk: --disable-log-requests and --disable-uvicorn-access-log turn
 // request logging off (vLLM 0.35.0 defines only --enable-log-requests, and
-// its parser adds the --disable- form of every --enable- flag), and --enable-log-outputs, --kv-offloading-size and
-// --kv-transfer-config, which log outputs or move KV data out of memory, are
-// never passed.
-func serverArgs(modelDir, model string, port, ctxSize int, gpuUtil string) []string {
+// its parser adds the --disable- form of every --enable- flag), and
+// --enable-log-outputs, --kv-offloading-size and --kv-transfer-config, which
+// log outputs or move KV data out of memory, are never passed.
+func serverArgs(modelDir, model string, port, ctxSize int, gpuUtil, reasoningParser string) []string {
 	args := []string{
 		"serve", modelDir,
 		"--served-model-name", model,
@@ -193,7 +194,30 @@ func serverArgs(modelDir, model string, port, ctxSize int, gpuUtil string) []str
 	if gpuUtil != "" {
 		args = append(args, "--gpu-memory-utilization", gpuUtil)
 	}
+	if reasoningParser != "" {
+		args = append(args, "--reasoning-parser", reasoningParser)
+	}
 	return args
+}
+
+// reasoningParsers are the reasoning parser names vLLM 0.35.0 registers, from
+// _REASONING_PARSERS_TO_REGISTER in vllm/reasoning/__init__.py. Update them
+// with PinnedVersion.
+var reasoningParsers = strings.Fields(`beam cohere_command3 cohere_command4
+	deepseek_r1 deepseek_v3 deepseek_v4 deepseek_v41 ernie45 gemma4 glm45 glm47
+	granite granite_thinking_parser hf holo2 hunyuan_a13b hy_v3 hy_v4 inkling
+	k2_horizon kimi_k2 kimi_k3 ling3 mimo minicpmv minimax_m2
+	minimax_m2_append_think minimax_m3 mistral muse muse_glimmer musespark
+	nemotron_v3 olmo3 openai_gptoss plamo3 poolside_v1 qwen3 ripple seed_oss
+	step3 step3p5 step5 zaya`)
+
+// CheckModel refuses a model vLLM would fail to start: one whose reasoning
+// parser vLLM does not register. The placement loop rejects the placement.
+func (a *Adapter) CheckModel(m contract.PlacedModel) error {
+	if m.ReasoningParser != "" && !slices.Contains(reasoningParsers, m.ReasoningParser) {
+		return fmt.Errorf("model %s asks for reasoning parser %q, which vLLM %s does not have", m.Model, m.ReasoningParser, PinnedVersion)
+	}
+	return nil
 }
 
 // Load starts `vllm serve` for m and returns once it listens, which vLLM
@@ -240,7 +264,7 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	return a.servers.Load(ctx, m.Model, func(port int) (supervise.Spec, error) {
 		return supervise.Spec{
 			Path: filepath.Join(dir, "venv", "bin", "vllm"),
-			Args: serverArgs(modelDir, m.Model, port, m.Context, gpuUtil),
+			Args: serverArgs(modelDir, m.Model, port, m.Context, gpuUtil, m.ReasoningParser),
 			Env:  env,
 			Dir:  tmp,
 		}, nil

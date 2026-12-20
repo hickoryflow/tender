@@ -10,6 +10,7 @@ import (
 	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/runtime"
 	"github.com/hickoryflow/tender/internal/runtime/runtimetest"
+	"github.com/hickoryflow/tender/internal/runtime/vllm"
 	"github.com/hickoryflow/tender/internal/state"
 )
 
@@ -82,6 +83,29 @@ func TestFitMemory(t *testing.T) {
 	res = Resources{MemTotalMB: 16384, MemFreeMB: 14000}
 	if reason, about := l.fit(context.Background(), add(pm("a", 8000, 0), pm("b", 8000, 0)), nil, nil, 0); reason == "" || about != "" {
 		t.Errorf("two models: reason %q, about %q; want a refusal about no one model", reason, about)
+	}
+}
+
+// A reasoning parser vLLM lacks would stop vllm serve from starting, so the
+// placement is rejected before anything changes.
+func TestReasoningParserChecked(t *testing.T) {
+	l := New(Config{
+		Adapters:  []runtime.Adapter{vllm.New(vllm.Config{})},
+		Resources: func() Resources { return Resources{MemTotalMB: 1 << 20, MemFreeMB: 1 << 20, DiskFreeMB: 1 << 20} },
+		State:     &state.State{},
+	})
+	for parser, fits := range map[string]bool{"": true, "qwen3": true, "deepseek_r1": true, "qwen": false, "none": false} {
+		m := contract.PlacedModel{Model: "q", Runtime: contract.VLLM, MemoryMB: 1000, ReasoningParser: parser}
+		reason, about := l.fit(context.Background(), []contract.PlacedModel{m}, nil, nil, 0)
+		if (reason == "") != fits || (!fits && (about != "q" || !strings.Contains(reason, parser))) {
+			t.Errorf("parser %q: reason %q about %q, want fits = %v", parser, reason, about, fits)
+		}
+	}
+	a := contract.PlacedModel{Model: "q", Runtime: contract.VLLM, ReasoningParser: "qwen3"}
+	b := a
+	b.ReasoningParser = ""
+	if same(a, b) {
+		t.Error("a changed reasoning parser does not reload the model")
 	}
 }
 
