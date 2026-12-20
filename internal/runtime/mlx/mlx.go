@@ -133,6 +133,11 @@ func (a *Adapter) ListModels(ctx context.Context) ([]rt.ModelFile, error) {
 	return a.models.List()
 }
 
+// DeleteModel deletes the model's files from ModelDir (rt.DeleteModelFiles).
+func (a *Adapter) DeleteModel(model string) (int64, bool, error) {
+	return rt.DeleteModelFiles(a.models.Dir, model)
+}
+
 func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress rt.Progress) error {
 	return a.models.Download(ctx, m, progress)
 }

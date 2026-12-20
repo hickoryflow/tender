@@ -339,6 +339,7 @@ func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) erro
 			return err
 		}
 	}
+	l.deleteFiles(p)
 
 	saved := contract.Placement{Version: p.Version, Models: slices.Clone(p.Models)}
 	l.cfg.State.Placement = &saved
@@ -775,4 +776,60 @@ func withLogTail(err error, path string, start int64) error {
 		}
 	}
 	return fmt.Errorf("%w; runtime log: %s", err, strings.Join(lines, " | "))
+}
+
+// deleteFiles deletes the files of each model p.DeleteFiles names, after the
+// placement's removals have unloaded them. A model that is placed, or still
+// loaded or draining, keeps its files and gets a delete_skipped event. A name
+// with nothing on disk is ignored, so Roundhouse can repeat a name until the
+// heartbeat stops listing it.
+func (l *Loop) deleteFiles(p contract.Placement) {
+	placed := map[string]bool{}
+	for _, m := range p.Models {
+		placed[m.Model] = true
+	}
+	for _, name := range p.DeleteFiles {
+		l.mu.Lock()
+		m := l.models[name]
+		l.mu.Unlock()
+		why := ""
+		switch {
+		case placed[name]:
+			why = "the placement still lists it"
+		case m != nil && m.state == contract.StateDraining:
+			why = "it is draining"
+		case m != nil:
+			why = "it is loaded"
+		}
+		if why != "" {
+			l.report(contract.Event{Type: contract.EventDeleteSkipped, PlacementVersion: p.Version, Model: name, Detail: "kept its files: " + why})
+			continue
+		}
+		var freed int64
+		var found bool
+		var err error
+		for _, ad := range l.cfg.Adapters {
+			d, ok := ad.(interface {
+				DeleteModel(model string) (int64, bool, error)
+			})
+			if !ok {
+				continue
+			}
+			n, f, derr := d.DeleteModel(name)
+			freed, found = freed+n, found || f
+			if derr != nil {
+				err = derr
+				break
+			}
+		}
+		switch {
+		case err != nil:
+			l.cfg.Logger.Warn("placement: deleting model files", "model", name, "error", err)
+			l.report(contract.Event{Type: contract.EventDeleteSkipped, PlacementVersion: p.Version, Model: name, Detail: "deleting its files: " + err.Error()})
+		case found:
+			mb := (freed + 1<<20 - 1) >> 20
+			l.cfg.Logger.Info("placement: deleted model files", "model", name, "freed_mb", mb)
+			l.report(contract.Event{Type: contract.EventFilesDeleted, PlacementVersion: p.Version, Model: name, FreedMB: mb})
+		}
+	}
 }

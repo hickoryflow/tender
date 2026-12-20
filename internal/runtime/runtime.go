@@ -6,6 +6,11 @@ package runtime
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/hickoryflow/tender/internal/contract"
 )
@@ -57,4 +62,50 @@ type Adapter interface {
 	// Endpoint returns the model's local OpenAI-compatible base URL, such as
 	// http://127.0.0.1:41001, or ok=false when it is not loaded.
 	Endpoint(model string) (baseURL string, ok bool)
+}
+
+// DeleteModelFiles deletes every file model may have in the model directory
+// dir, in any runtime's layout: a GGUF file, a model or split directory, their
+// .sha256 markers, and partial downloads and unpacks. It returns the bytes it
+// freed and whether anything was there; a model with nothing on disk is not an
+// error, so a repeated call does nothing. A name that could reach outside dir
+// is refused.
+func DeleteModelFiles(dir, model string) (freed int64, found bool, err error) {
+	for _, seg := range strings.Split(model, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.ContainsAny(seg, `\:`) {
+			return 0, false, fmt.Errorf("bad model name %q", model)
+		}
+	}
+	base := strings.ReplaceAll(model, "/", "--")
+	dl := filepath.Join(dir, ".downloads")
+	paths := []string{
+		filepath.Join(dir, base+".gguf"), filepath.Join(dir, base+".gguf.sha256"), filepath.Join(dir, base+".gguf.part"),
+		filepath.Join(dir, base), filepath.Join(dir, base+".sha256"), filepath.Join(dir, ".tmp-"+base),
+		filepath.Join(dl, base+".gguf.tar"), filepath.Join(dl, base+".gguf.tar.part"),
+		filepath.Join(dl, base+".tar"), filepath.Join(dl, base+".tar.part"),
+	}
+	for _, p := range paths {
+		if parent := filepath.Dir(p); parent != filepath.Clean(dir) && parent != filepath.Clean(dl) {
+			return 0, false, fmt.Errorf("bad model name %q", model)
+		}
+	}
+	for _, p := range paths {
+		if _, err := os.Lstat(p); err != nil {
+			continue
+		}
+		found = true
+		// WalkDir does not follow symlinks, so only files under dir count.
+		filepath.WalkDir(p, func(_ string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type().IsRegular() {
+				if fi, err := d.Info(); err == nil {
+					freed += fi.Size()
+				}
+			}
+			return nil
+		})
+		if err := os.RemoveAll(p); err != nil {
+			return freed, found, err
+		}
+	}
+	return freed, found, nil
 }

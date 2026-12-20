@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.9.1
+  version: 1.10.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -232,6 +232,18 @@ components:
         models_on_disk:
           type: array
           items: {type: string}
+        model_files:
+          type: array
+          description: "Contract 1.10.0 and later: one entry per complete model on disk, across runtimes. models_on_disk keeps listing the names"
+          items:
+            type: object
+            required: [model, runtime, sha256, size_mb]
+            additionalProperties: false
+            properties:
+              model: {type: string}
+              runtime: {$ref: '#/components/schemas/RuntimeName'}
+              sha256: {type: string, description: "Hex SHA-256 of what was downloaded: the file, or the archive for a directory or split model"}
+              size_mb: {type: integer, minimum: 0, description: "Size on disk, rounded up to whole MB"}
         models_loaded:
           type: array
           items:
@@ -272,6 +284,10 @@ components:
         models:
           type: array
           items: {$ref: '#/components/schemas/PlacedModel'}
+        delete_files:
+          type: array
+          items: {type: string}
+          description: "Contract 1.10.0 and later: model names whose files the node deletes from its model directory (the model's file or directory, its .sha256 and any partial download) once this placement is applied. A name that is in models, or whose model is still loaded or draining, is skipped with a delete_skipped event. Deleting is idempotent: a name with nothing on disk is ignored. Tender applies a placement only when its version changes, so a change to delete_files needs a new version"
         reserve_mb: {type: integer, minimum: 0, default: 0, description: "Memory in MB kept for other work on the machine, set per node by an admin. Contract 1.9.0 and later; its meaning is 1.9.1's. It comes off the machine's total model memory, not off free memory: loaded models together may use at most the GPU memory of a discrete NVIDIA card, or system memory otherwise, less reserve_mb, and on Apple silicon no more than the GPU's share of unified memory. Separately, every placement must fit in what is free now (on the card, with a discrete one) plus what removed models free, without the reserve. Absent means 0"}
     PlacedModel:
       type: object
@@ -311,7 +327,7 @@ components:
       properties:
         type:
           type: string
-          enum: [download_progress, runtime_installed, loaded, ready, draining, unloaded, failed, placement_rejected, placement_applied]
+          enum: [download_progress, runtime_installed, loaded, ready, draining, unloaded, failed, placement_rejected, placement_applied, files_deleted, delete_skipped]
         at: {type: string, format: date-time}
         model: {type: string}
         runtime: {$ref: '#/components/schemas/RuntimeName'}
@@ -319,6 +335,7 @@ components:
         bytes_done: {type: integer, minimum: 0}
         bytes_total: {type: integer, minimum: 0}
         tokens_per_second: {type: number, minimum: 0}
+        freed_mb: {type: integer, minimum: 0, description: "On files_deleted (contract 1.10.0 and later): disk space freed, rounded up to whole MB"}
         detail: {type: string, maxLength: 2000, description: "Human-readable reason, shown in the admin console. Tender cuts longer text to 2000 characters"}
         tender_version: {type: string, description: "On a failed Tender update: the version the update was to"}
         update_result:

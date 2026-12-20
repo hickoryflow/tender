@@ -140,6 +140,21 @@ func (s *Server) SetPlacement(nodeID string, models []contract.PlacedModel) (con
 	return n.placement, nil
 }
 
+// SetDeleteFiles asks a node to delete the files of the named models: the
+// next placement version keeps the models and carries delete_files, as
+// Roundhouse sends it until the heartbeat stops listing a name.
+func (s *Server) SetDeleteFiles(nodeID string, names []string) (contract.Placement, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[nodeID]
+	if !ok {
+		return contract.Placement{}, ErrUnknownNode
+	}
+	n.placement.Version++
+	n.placement.DeleteFiles = append([]string(nil), names...)
+	return n.placement, nil
+}
+
 // SetTenderUpdate asks a node to run another Tender version: later heartbeat
 // replies carry tender_version_wanted and a tender_update link to binary,
 // which the mock serves from its cache. signature is the base64 release-key

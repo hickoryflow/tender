@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.9.1"
+const ContractVersion = "1.10.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -41,6 +41,7 @@ type Heartbeat struct {
 	Hardware         Hardware        `json:"hardware"`
 	Runtimes         []RuntimeStatus `json:"runtimes"`
 	ModelsOnDisk     []string        `json:"models_on_disk"`
+	ModelFiles       []ModelFile     `json:"model_files,omitempty"`
 	ModelsLoaded     []LoadedModel   `json:"models_loaded"`
 	QueueDepth       int             `json:"queue_depth"`
 	PlacementVersion int64           `json:"placement_version"`
@@ -101,6 +102,17 @@ type Placement struct {
 	Version   int64         `json:"version"`
 	Models    []PlacedModel `json:"models"`
 	ReserveMB int64         `json:"reserve_mb,omitempty"`
+	// DeleteFiles names models whose files the node deletes once the
+	// placement is applied, unless they are placed or loaded.
+	DeleteFiles []string `json:"delete_files,omitempty"`
+}
+
+// ModelFile is one model on the node's disk, in the heartbeat.
+type ModelFile struct {
+	Model   string      `json:"model"`
+	Runtime RuntimeName `json:"runtime"`
+	SHA256  string      `json:"sha256"`
+	SizeMB  int64       `json:"size_mb"`
 }
 
 type PlacedModel struct {
@@ -136,6 +148,8 @@ const (
 	EventFailed            EventType = "failed"
 	EventPlacementRejected EventType = "placement_rejected"
 	EventPlacementApplied  EventType = "placement_applied"
+	EventFilesDeleted      EventType = "files_deleted"
+	EventDeleteSkipped     EventType = "delete_skipped"
 )
 
 type Event struct {
@@ -147,6 +161,7 @@ type Event struct {
 	BytesDone        int64       `json:"bytes_done,omitempty"`
 	BytesTotal       int64       `json:"bytes_total,omitempty"`
 	TokensPerSecond  float64     `json:"tokens_per_second,omitempty"`
+	FreedMB          int64       `json:"freed_mb,omitempty"`
 	Detail           string      `json:"detail,omitempty"`
 	TenderVersion    string      `json:"tender_version,omitempty"`
 	UpdateResult     string      `json:"update_result,omitempty"`

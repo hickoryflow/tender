@@ -171,6 +171,27 @@ func TestPlacementEndToEnd(t *testing.T) {
 	if findEvent(mock.Events(nodeID), contract.EventReady, "embed") == nil {
 		t.Fatalf("embedding model not ready: %+v", findEvent(mock.Events(nodeID), contract.EventFailed, "embed"))
 	}
+	listed := func(name string) bool {
+		hbs := mock.Heartbeats(nodeID)
+		return slices.ContainsFunc(hbs[len(hbs)-1].ModelFiles, func(f contract.ModelFile) bool { return f.Model == name })
+	}
+	waitFor(t, "a heartbeat listing alpha's files", func() bool { return listed("alpha") && listed("beta") })
+
+	// Deleting files: alpha is gone from the placement, so its files go; beta
+	// is still placed, so its files stay.
+	p4, err := mock.SetDeleteFiles(nodeID, []string{"alpha", "beta"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v4 := p4.Version
+	waitFor(t, "files_deleted for alpha", func() bool { return hasEvent(contract.EventFilesDeleted, "alpha", v4) })
+	if e := findEvent(mock.Events(nodeID), contract.EventFilesDeleted, "alpha"); e.FreedMB != 10 {
+		t.Fatalf("freed_mb = %d, want 10", e.FreedMB)
+	}
+	if !hasEvent(contract.EventDeleteSkipped, "beta", v4) || slices.Contains(fake.Calls(), "delete beta") {
+		t.Fatalf("beta's files were not kept: %v", fake.Calls())
+	}
+	waitFor(t, "a heartbeat without alpha's files", func() bool { return !listed("alpha") && listed("beta") })
 
 	// 4. A restart reloads the last placement from the state file, with
 	// Roundhouse unreachable, and the proxy still accepts valid tokens.
@@ -182,8 +203,8 @@ func TestPlacementEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st2.Placement == nil || st2.Placement.Version != v3 {
-		t.Fatalf("saved placement = %+v, want version %d", st2.Placement, v3)
+	if st2.Placement == nil || st2.Placement.Version != v4 {
+		t.Fatalf("saved placement = %+v, want version %d", st2.Placement, v4)
 	}
 	stop2, proxyURL2, _ := startNode(t, client, st2, stateFile, rebooted, nil)
 	defer stop2()

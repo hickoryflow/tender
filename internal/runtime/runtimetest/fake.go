@@ -103,6 +103,18 @@ func (f *Fake) Loaded(model string) bool {
 
 func (f *Fake) Name() contract.RuntimeName { return f.name }
 
+// DeleteModel removes the model from the fake disk.
+func (f *Fake) DeleteModel(model string) (int64, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	mf, ok := f.disk[model]
+	delete(f.disk, model)
+	if ok {
+		f.calls = append(f.calls, "delete "+model)
+	}
+	return mf.Bytes, ok, nil
+}
+
 func (f *Fake) Install(ctx context.Context, version string, sources []contract.RuntimeArchive) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

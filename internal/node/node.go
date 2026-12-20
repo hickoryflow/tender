@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -312,10 +313,14 @@ func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 		if files, err := ad.ListModels(ctx); err == nil {
 			for _, f := range files {
 				hb.ModelsOnDisk = append(hb.ModelsOnDisk, f.Model)
+				hb.ModelFiles = append(hb.ModelFiles, contract.ModelFile{
+					Model: f.Model, Runtime: ad.Name(), SHA256: strings.ToLower(f.SHA256), SizeMB: (f.Bytes + 1<<20 - 1) >> 20,
+				})
 			}
 		}
 	}
 	slices.Sort(hb.ModelsOnDisk)
+	slices.SortFunc(hb.ModelFiles, func(a, b contract.ModelFile) int { return strings.Compare(a.Model, b.Model) })
 
 	hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	reply, err := n.cfg.Client.Heartbeat(hctx, hb)

@@ -63,6 +63,11 @@ func New(cfg Config) *Adapter {
 
 func (a *Adapter) Name() contract.RuntimeName { return contract.LlamaCpp }
 
+// DeleteModel deletes the model's files from ModelDir (rt.DeleteModelFiles).
+func (a *Adapter) DeleteModel(model string) (int64, bool, error) {
+	return rt.DeleteModelFiles(a.cfg.ModelDir, model)
+}
+
 // modelFile maps a model name, which may contain slashes, to its file.
 func (a *Adapter) modelFile(model string) (string, error) {
 	name := strings.ReplaceAll(model, "/", "--")

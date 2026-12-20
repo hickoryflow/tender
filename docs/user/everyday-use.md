@@ -25,7 +25,7 @@ Under each warn or FAIL line is a **Fix:** line that says what to do. Tender nev
 
 ## If your admin removed the computer
 
-If your admin removed the computer in Roundhouse, it stops getting work, and `sudo tender doctor` says Roundhouse no longer accepts it. To bring it back, ask your admin for a new **Add a machine** line and paste it. Tender sees that the old connection is gone and joins the computer again as a new machine. Models it already downloaded stay on the disk. If the computer's clock is wrong, Roundhouse turns it away too; Tender says so instead, and you fix the time and paste the same line again.
+If your admin removed the computer in Roundhouse, it stops getting work, and `sudo tender doctor` says Roundhouse no longer accepts it. To bring it back, ask your admin for a new **Add a machine** line and paste it. Tender sees that the old connection is gone and joins the computer again as a new machine. Models it already downloaded stay on the disk. Your admin can see the downloaded models in Roundhouse and delete ones the computer no longer runs to free space; Tender never deletes a model that is in use. If the computer's clock is wrong, Roundhouse turns it away too; Tender says so instead, and you fix the time and paste the same line again.
 
 The line won't put an older Tender on a computer that's already connected. Tender says so and changes nothing.
 

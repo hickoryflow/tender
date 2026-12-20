@@ -19,6 +19,7 @@ import (
 //	POST /admin/nodes/{id}/revoke                -> 204
 //	GET  /admin/nodes/{id}/placement             -> Placement
 //	PUT  /admin/nodes/{id}/placement             {"models": [PlacedModel...]} -> Placement with the next version
+//	PUT  /admin/nodes/{id}/delete-files          ["model", ...] -> Placement with the next version, same models
 //	GET  /admin/nodes/{id}/heartbeats            -> [Heartbeat...]
 //	GET  /admin/nodes/{id}/events                -> [Event...]
 //	POST /admin/nodes/{id}/inference-tokens      {"model": "...", "no_store": false, "ttl_seconds": 60} -> {"token": "..."}
@@ -59,6 +60,15 @@ func (s *Server) adminRoutes(m *http.ServeMux) {
 			}
 		}
 		p, err := s.SetPlacement(r.PathValue("id"), in.Models)
+		writeResult(w, p, err)
+	})
+	m.HandleFunc("PUT /admin/nodes/{id}/delete-files", func(w http.ResponseWriter, r *http.Request) {
+		var names []string
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&names); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		p, err := s.SetDeleteFiles(r.PathValue("id"), names)
 		writeResult(w, p, err)
 	})
 	m.HandleFunc("GET /admin/nodes/{id}/heartbeats", func(w http.ResponseWriter, r *http.Request) {
