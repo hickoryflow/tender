@@ -161,3 +161,52 @@ func TestProgressGate(t *testing.T) {
 		}
 	}
 }
+
+// A paused node loads nothing after a restart, until it resumes.
+func TestPauseSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	file := filepath.Join(t.TempDir(), "state.json")
+	fake := runtimetest.New(contract.LlamaCpp)
+	defer fake.Close()
+	newLoop := func(st *state.State, f *runtimetest.Fake) *Loop {
+		return New(Config{
+			Adapters:  []runtime.Adapter{f},
+			Resources: func() Resources { return Resources{MemTotalMB: 1 << 20, MemFreeMB: 1 << 20, DiskFreeMB: 1 << 20} },
+			State:     st, StateFile: file, Report: func(contract.Event) {}, Drainer: noDrain{},
+		})
+	}
+	l := newLoop(&state.State{}, fake)
+	m := contract.PlacedModel{Model: "a", Runtime: contract.LlamaCpp, RuntimeVersion: "b1", SHA256: "ab", SizeMB: 1, MemoryMB: 10}
+	if err := l.Apply(ctx, contract.Placement{Version: 1, Models: []contract.PlacedModel{m}}); err != nil || !fake.Loaded("a") {
+		t.Fatalf("apply: %v, loaded %v", err, fake.Loaded("a"))
+	}
+	if err := l.Pause(ctx); err != nil || fake.Loaded("a") {
+		t.Fatalf("pause: %v, loaded %v", err, fake.Loaded("a"))
+	}
+
+	rebooted := fake.Reboot()
+	defer rebooted.Close()
+	st, err := state.Load(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l = newLoop(st, rebooted)
+	if err := l.Restore(ctx); err != nil || rebooted.Loaded("a") {
+		t.Fatalf("restore while paused: %v, loaded %v", err, rebooted.Loaded("a"))
+	}
+	if err := l.Apply(ctx, contract.Placement{Version: 2, Models: []contract.PlacedModel{m}}); err != nil || rebooted.Loaded("a") {
+		t.Fatalf("placement while paused: %v, loaded %v", err, rebooted.Loaded("a"))
+	}
+	if err := l.Reopen(ctx); err != nil || !rebooted.Loaded("a") {
+		t.Fatalf("resume: %v, loaded %v", err, rebooted.Loaded("a"))
+	}
+	if st, _ := state.Load(file); st.Paused {
+		t.Fatal("still paused in the state file after resume")
+	}
+}
+
+type noDrain struct{}
+
+func (noDrain) DrainModel(string)                  {}
+func (noDrain) ResumeModel(string)                 {}
+func (noDrain) Wait(context.Context, string) error { return nil }

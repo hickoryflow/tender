@@ -38,6 +38,9 @@ type State struct {
 	Placement *contract.Placement `json:"placement,omitempty"`
 	// Models is the inventory of verified model files on disk.
 	Models []Model `json:"models"`
+	// Paused is set by `tender pause`: the node loads no models and takes no
+	// requests, even after a restart, until `tender resume`.
+	Paused bool `json:"paused,omitempty"`
 }
 
 // Model is one verified model file on disk.

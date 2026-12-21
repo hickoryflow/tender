@@ -5,11 +5,20 @@ Most of the time you can forget Tender is there. These are the few things you mi
 | To do this | Type |
 | --- | --- |
 | See if the computer is connected and which models it is running | `tender status` |
-| Free up the computer for something else, such as gaming or a big job. Tender finishes what it's doing, takes no new work and closes its models so the memory is yours again | `sudo tender drain` |
-| Let the computer take work again. Starting the models can take a few minutes | `sudo tender undrain` |
+| Pause, to free up the computer for something else, such as gaming or a big job. Tender finishes what it's doing, takes no new work and closes its models so the memory is yours again. It stays paused after a restart, until you resume it | `sudo tender pause` |
+| Resume, so the computer takes work again. Starting the models can take a few minutes | `sudo tender resume` |
 | Check that the computer is set up right, and find out what to fix if it isn't | `sudo tender doctor` |
 | See what Tender has been doing, for example to send to your admin | `tender logs` |
 | Remove the computer from Roundhouse for good | `sudo tender leave` |
+
+On Windows you can pause and resume from PowerShell, without opening Ubuntu or typing a password:
+
+```powershell
+wsl -u root tender pause
+wsl -u root tender resume
+```
+
+`tender drain` and `tender undrain` still work too; they are the old names.
 
 ## If something seems wrong
 

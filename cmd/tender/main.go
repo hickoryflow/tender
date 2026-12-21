@@ -68,8 +68,9 @@ commands:
   status         show connection, placement and models
   doctor         check this machine and say what to fix
   logs           follow the service log
-  drain          stop taking new requests
-  undrain        take new requests again
+  pause          unload every model and take no work, even after a restart,
+                 to free the machine for games or other work (alias: drain)
+  resume         load the models again and take work (alias: undrain)
   leave          unload models and remove this node
   run            run the service in the foreground (used by systemd and launchd)
   version [--key]
@@ -83,7 +84,7 @@ func main() {
 	}
 	cmds := map[string]func([]string) error{
 		"join": join, "doctor": doctorCmd, "status": status, "logs": logs, "drain": drain,
-		"undrain": undrain, "leave": leave, "run": run, "version": versionCmd,
+		"undrain": undrain, "pause": drain, "resume": undrain, "leave": leave, "run": run, "version": versionCmd,
 		update.WatchdogCommand: watchdog,
 	}
 	cmd, ok := cmds[os.Args[1]]
@@ -481,7 +482,7 @@ func status(args []string) error {
 	fmt.Printf("Placement:  version %d\n", s.PlacementVersion)
 	fmt.Printf("Queue:      %d requests\n", s.QueueDepth)
 	if s.Draining {
-		fmt.Println("Draining:   yes, taking no new requests (tender undrain to resume)")
+		fmt.Println("Paused:     yes, no models loaded and no new work (sudo tender resume to take work again)")
 	}
 	if len(s.Models) == 0 {
 		fmt.Println("Models:     none")
@@ -508,7 +509,7 @@ func drain(args []string) error {
 	if err := controlCall("/drain", 10*time.Minute); err != nil {
 		return err
 	}
-	fmt.Println("Drained: no models are loaded and no new requests start. Run tender undrain to take work again.")
+	fmt.Println("Paused: no models are loaded and no new work starts, and it stays that way after a restart. Run sudo tender resume to take work again.")
 	return nil
 }
 

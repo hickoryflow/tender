@@ -165,6 +165,9 @@ func New(cfg Config) *Node {
 		Rewrite:       cfg.Rewrite,
 		Logger:        cfg.Logger,
 	})
+	if cfg.State.Paused {
+		n.proxy.Drain() // `tender pause` holds across restarts
+	}
 	return n
 }
 
@@ -559,16 +562,17 @@ func (n *Node) statusHandler() http.Handler {
 // controlHandler serves the root-only control socket:
 //
 //	GET  /status   -> Status
-//	POST /drain    stop taking new requests, then unload every model to free memory
-//	POST /undrain  load the saved placement again and take requests
+//	POST /drain    pause: stop taking new requests and unload every model to free
+//	               memory, until /undrain, even across restarts
+//	POST /undrain  resume: load the saved placement again and take requests
 //	POST /unload   drain and unload every model and ignore later placements (tender leave)
 func (n *Node) controlHandler() http.Handler {
 	m := http.NewServeMux()
 	m.Handle("GET /status", n.statusHandler())
 	m.HandleFunc("POST /drain", func(w http.ResponseWriter, r *http.Request) {
 		n.proxy.Drain()
-		n.log.Info("node: draining and unloading every model")
-		if err := n.loop.UnloadAll(r.Context()); err != nil {
+		n.log.Info("node: pausing: draining and unloading every model")
+		if err := n.loop.Pause(r.Context()); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

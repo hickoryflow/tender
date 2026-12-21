@@ -246,6 +246,12 @@ func (l *Loop) Apply(ctx context.Context, p contract.Placement) error {
 // restart or reboot. It skips the fit check: the models fitted when they were
 // applied, and runtimes a previous Tender left running already use memory.
 func (l *Loop) Restore(ctx context.Context) error {
+	if l.cfg.State.Paused {
+		l.mu.Lock()
+		l.closed = true
+		l.mu.Unlock()
+		return nil
+	}
 	if l.cfg.State.Placement == nil {
 		return nil
 	}
@@ -274,14 +280,39 @@ func (l *Loop) UnloadAll(ctx context.Context) error {
 	return nil
 }
 
-// Reopen undoes UnloadAll: it takes placements again and brings back the
-// saved one. A placement ignored while closed was never handled, so the next
-// heartbeat fetches it.
+// Pause is UnloadAll for `tender pause`, saved in the state file first so the
+// node stays paused across restarts until Reopen.
+func (l *Loop) Pause(ctx context.Context) error {
+	if err := l.setPaused(true); err != nil {
+		return err
+	}
+	return l.UnloadAll(ctx)
+}
+
+// Reopen undoes UnloadAll and Pause: it takes placements again and brings
+// back the saved one. A placement ignored while closed was never handled, so
+// the next heartbeat fetches it.
 func (l *Loop) Reopen(ctx context.Context) error {
+	if err := l.setPaused(false); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	l.closed = false
 	l.mu.Unlock()
 	return l.Restore(ctx)
+}
+
+func (l *Loop) setPaused(paused bool) error {
+	l.busy.Lock()
+	defer l.busy.Unlock()
+	if l.cfg.State.Paused == paused {
+		return nil
+	}
+	l.cfg.State.Paused = paused
+	if err := state.Save(l.cfg.StateFile, l.cfg.State); err != nil {
+		return fmt.Errorf("placement: saving state: %w", err)
+	}
+	return nil
 }
 
 func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) error {
