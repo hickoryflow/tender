@@ -93,7 +93,7 @@ Tender compares what Roundhouse wants with what the node has, and closes the gap
 2. Tender works out which models to add and which to remove.
 3. It checks memory and disk for the additions. If they do not fit, it reports a rejection and changes nothing.
 4. It drains each model being removed: it takes no new requests, lets running ones finish or reach a time limit, then unloads the model.
-5. It installs the runtime if the node lacks it, downloads any missing model and reports progress.
+5. It installs the runtime if the node lacks it, downloads any missing model and reports progress: a `download_progress` event per 1% of the file (per 256 MB when the size is unknown), at least 2 seconds apart, plus one at 100%.
 6. It loads each new model, waits for a health check, runs one test prompt and measures tokens per second. An embedding model, which llama.cpp marks with a `pooling_type` key in its GGUF metadata, cannot generate text, so it gets one tiny `/v1/embeddings` request instead and reports 0 tokens per second. When the health check or test prompt fails, the failed event's detail ends with the last 8 lines the runtime's server logged during this load, so it says why. Only output since this load started is read, and the runtime has had no traffic but Tender's fixed test request, so no prompt or reply content appears. mlx_lm loads the model on its first request and answers 404 when it can't, which Tender reports as "mlx_lm could not load the model".
 7. It reports the model ready, and Roundhouse starts routing requests to it.
 8. It saves the applied placement and the model inventory to the state file.
@@ -112,7 +112,7 @@ Details:
 | Failure | Behaviour |
 | --- | --- |
 | Runtime crash | Restart with backoff (1 s, then 2 s, up to 30 s). Until the restarted runtime passes its health check, the model shows `loading` in heartbeats and the proxy refuses it, and a `failed` event says it is restarting; a `ready` event follows. Three crashes without 10 stable minutes between them mark the model failed, and the runtime unhealthy, until the next placement version, which retries it |
-| Roundhouse unreachable | Keep serving the last known placement. The proxy still accepts valid tokens, because it verifies them with the stored public key. Events wait in a queue of up to 1000, which drops download progress first when full, and are sent in order once a heartbeat succeeds |
+| Roundhouse unreachable | Keep serving the last known placement. The proxy still accepts valid tokens, because it verifies them with the stored public key. Events wait in a queue of up to 1000, which drops download progress first when full, and are sent in order once a heartbeat succeeds. A model's new download progress replaces its progress still waiting, so a backlog never delays a `ready` or `failed` event |
 | Tender restart or reboot | Reload the last placement from a small local state file and bring the same models back up |
 | Rejected placement | The node keeps its previous state, and the Roundhouse admin console shows why |
 

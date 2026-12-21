@@ -96,8 +96,9 @@ type Node struct {
 	updating bool
 	upLastAt map[string]time.Time // when each version last failed or had its final result sent
 
-	evMu   sync.Mutex
-	events []contract.Event
+	evMu    sync.Mutex
+	events  []contract.Event
+	sending int // events at the front of events that eventSender is posting
 
 	stMu      sync.Mutex
 	lastOK    time.Time
@@ -444,7 +445,7 @@ func (n *Node) update(ctx context.Context, version string, upd contract.TenderUp
 func (n *Node) flushEvents() {
 	n.evMu.Lock()
 	batch := slices.Clone(n.events)
-	n.events = nil
+	n.events, n.sending = nil, 0
 	n.evMu.Unlock()
 	for len(batch) > 0 {
 		k := min(len(batch), 100)
@@ -460,17 +461,27 @@ func (n *Node) flushEvents() {
 
 // report queues an event for Roundhouse. It never blocks. It cuts a detail
 // longer than Roundhouse accepts, which would get the whole batch refused.
-// When the queue is full, as in a long Roundhouse outage, it drops download
-// progress first, then the oldest event.
+// A model's download progress replaces its progress that is still waiting,
+// so a backlog of progress never holds up a ready or failed event. When the
+// queue is full, as in a long Roundhouse outage, it drops download progress
+// first, then the oldest event. Events being sent are left alone.
 func (n *Node) report(e contract.Event) {
 	if utf8.RuneCountInString(e.Detail) > maxDetail {
 		e.Detail = string([]rune(e.Detail)[:maxDetail-1]) + "…"
 	}
 	n.evMu.Lock()
+	waiting := n.events[n.sending:]
+	if e.Type == contract.EventDownloadProgress {
+		if i := slices.IndexFunc(waiting, func(q contract.Event) bool {
+			return q.Type == contract.EventDownloadProgress && q.Model == e.Model
+		}); i >= 0 {
+			n.events = slices.Delete(n.events, n.sending+i, n.sending+i+1)
+		}
+	}
 	n.events = append(n.events, e)
 	if len(n.events) > maxQueuedEvents {
-		i := slices.IndexFunc(n.events, func(e contract.Event) bool { return e.Type == contract.EventDownloadProgress })
-		n.events = slices.Delete(n.events, max(i, 0), max(i, 0)+1)
+		i := n.sending + max(0, slices.IndexFunc(n.events[n.sending:], func(e contract.Event) bool { return e.Type == contract.EventDownloadProgress }))
+		n.events = slices.Delete(n.events, i, i+1)
 	}
 	n.evMu.Unlock()
 	n.kickEvents()
@@ -494,6 +505,7 @@ func (n *Node) eventSender(ctx context.Context) {
 		}
 		n.evMu.Lock()
 		batch := slices.Clone(n.events[:min(len(n.events), 100)])
+		n.sending = len(batch)
 		n.evMu.Unlock()
 		if len(batch) == 0 {
 			continue
@@ -503,13 +515,17 @@ func (n *Node) eventSender(ctx context.Context) {
 		cancel()
 		var se *control.StatusError
 		if err != nil && !(errors.As(err, &se) && se.Status < 500) {
+			n.evMu.Lock()
+			n.sending = 0
+			n.evMu.Unlock()
 			continue // retried after the next heartbeat
 		}
 		if err != nil {
 			n.log.Error("node: Roundhouse refused events; dropping them", "count", len(batch), "error", err)
 		}
 		n.evMu.Lock()
-		n.events = n.events[min(len(batch), len(n.events)):]
+		n.events = n.events[n.sending:]
+		n.sending = 0
 		more := len(n.events) > 0
 		n.evMu.Unlock()
 		if more {

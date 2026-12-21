@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/runtime"
@@ -132,5 +133,31 @@ func TestWithLogTail(t *testing.T) {
 	}
 	if strings.Contains(got, "SECRET") {
 		t.Error("the detail holds output from before this load")
+	}
+}
+
+func TestProgressGate(t *testing.T) {
+	const total = 20 << 30 // 20 GB: 1% is about 205 MB
+	t0 := time.Unix(0, 0)
+	var g progressGate
+	sent := func(done int64, after time.Duration) bool { return g.pass(done, total, t0.Add(after)) }
+	for _, c := range []struct {
+		done  int64
+		after time.Duration
+		want  bool
+	}{
+		{0, 0, true},                                // the first call
+		{total / 200, 5 * time.Second, false},       // 0.5%: same percent
+		{total/100 + 1, time.Second, false},         // 1% but under 2 s
+		{total/100 + 1, 2 * time.Second, true},      // 1% and 2 s: both
+		{total * 50 / 100, 3 * time.Second, false},  // a fast link: 2 s rules
+		{total * 51 / 100, 4 * time.Second, true},   //
+		{total - 1, 4500 * time.Millisecond, false}, // 99%, under 2 s
+		{total, 4600 * time.Millisecond, true},      // 100% always
+		{total, 9 * time.Second, false},             // but only once
+	} {
+		if got := sent(c.done, c.after); got != c.want {
+			t.Errorf("done %d at %v: sent = %v, want %v", c.done, c.after, got, c.want)
+		}
 	}
 }

@@ -355,6 +355,29 @@ func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) erro
 	return nil
 }
 
+// progressGate spaces out download_progress events: one per 1% of the file
+// (per 256 MB when the size is unknown) and at least 2 seconds apart, so a
+// slow download still moves and a fast one sends at most 100. The first call
+// and the end of the file always pass.
+type progressGate struct {
+	step int64
+	at   time.Time
+	sent bool
+}
+
+func (g *progressGate) pass(done, total int64, now time.Time) bool {
+	step := done >> 28
+	if total > 0 {
+		step = done * 100 / total
+	}
+	end := total > 0 && done >= total
+	if g.sent && !(end && g.step != step) && (step == g.step || now.Sub(g.at) < 2*time.Second) {
+		return false
+	}
+	g.step, g.at, g.sent = step, now, true
+	return true
+}
+
 // same reports whether a running model can stay as it is under the new spec.
 // Source is a short-lived link that changes on every fetch, so it is ignored.
 func same(a, b contract.PlacedModel) bool {
@@ -546,15 +569,9 @@ func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
 	}
 
 	if !l.onDisk(ctx, ad, m) {
-		last := int64(-1)
+		var gate progressGate
 		err := ad.Download(ctx, m, func(done, total int64) {
-			// One event per tenth of the file, or per 256 MB when the size is unknown.
-			step := done >> 28
-			if total > 0 {
-				step = done * 10 / total
-			}
-			if step != last {
-				last = step
+			if gate.pass(done, total, time.Now()) {
 				l.report(contract.Event{Type: contract.EventDownloadProgress, Model: m.Model, Runtime: m.Runtime, BytesDone: done, BytesTotal: total})
 			}
 		})
