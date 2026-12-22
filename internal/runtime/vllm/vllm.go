@@ -315,7 +315,7 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	}
 	err = a.servers.LoadPool(ctx, m.Model, build, pyrt.Rank{
 		Ready:  func() bool { return peersUp(p) },
-		Lost:   r.lost,
+		Lost:   r.Lost,
 		Joined: func() bool { return joined(p) },
 	})
 	if err != nil && ctx.Err() != nil {

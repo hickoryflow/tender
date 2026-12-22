@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/hickoryflow/tender/internal/contract"
+	rt "github.com/hickoryflow/tender/internal/runtime"
 )
 
 // Every rank's launch points at the head's link address and keeps Gloo,
@@ -132,23 +133,23 @@ func TestPeerLeft(t *testing.T) {
 	}
 	from("127.0.0.2", port) // the worker's vLLM joins
 	poll()
-	if worker.lost(run1) {
+	if worker.Lost(run1) {
 		t.Fatal("worker lost its peer while the head stayed up")
 	}
 	run2 := time.Now() // the worker restarts after its own crash
 	head.close()
 	head, _ = store(t, port) // a new head listens again at once
-	waitUntil(t, "the worker to see the head go", func() bool { return worker.lost(run1) })
+	waitUntil(t, "the worker to see the head go", func() bool { return worker.Lost(run1) })
 	v := from("127.0.0.2", port) // run 2 joins the new head
 	poll()
-	if !worker.lost(run1) || worker.lost(run2) {
-		t.Errorf("run 1 lost its peer = %v, want true; run 2 = %v, want false", worker.lost(run1), worker.lost(run2))
+	if !worker.Lost(run1) || worker.Lost(run2) {
+		t.Errorf("run 1 lost its peer = %v, want true; run 2 = %v, want false", worker.Lost(run1), worker.Lost(run2))
 	}
 	v.Close()
 	cancel()
 	canary := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.2"), uint16(port))
 	waitUntil(t, "the canary to close", func() bool {
-		return !slices.ContainsFunc(sockets(), func(s sock) bool { return s.local == canary && s.state == established })
+		return !slices.ContainsFunc(rt.Sockets(), func(s rt.Socket) bool { return s.Local == canary && s.State == rt.Established })
 	})
 
 	// The head: a peer's vLLM leaves while the head still listens, and a
@@ -169,8 +170,8 @@ func TestPeerLeft(t *testing.T) {
 		poll()
 		c.end(peer)
 		poll()
-		if h.lost(run) != c.wantLost {
-			t.Errorf("%s: head lost its peer = %v, want %v", c.name, h.lost(run), c.wantLost)
+		if h.Lost(run) != c.wantLost {
+			t.Errorf("%s: head lost its peer = %v, want %v", c.name, h.Lost(run), c.wantLost)
 		}
 		cancel()
 		peer.Close()

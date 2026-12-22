@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/hickoryflow/tender/internal/contract"
+	rt "github.com/hickoryflow/tender/internal/runtime"
 	"github.com/hickoryflow/tender/internal/runtime/supervise"
 )
 
@@ -204,7 +205,7 @@ func (a *Adapter) loadWorker(ctx context.Context, m contract.PlacedModel) error 
 	}
 	spec.Path = filepath.Join(filepath.Dir(spec.Path), "ggml-rpc-server")
 	spec.Env = append(spec.Env, "LLAMA_CACHE="+a.PoolCacheDir())
-	proc, err := a.start(spec, m.Model, nil)
+	proc, err := a.start(spec, m.Model, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -261,4 +262,47 @@ func listening(addr string) bool {
 		}
 	}
 	return false
+}
+
+// watchHead records in log when a head's llama-server joins its pool and
+// each time a worker closes its end of their connection, until ctx ends.
+// llama-server opens one connection per worker once it loads and keeps it,
+// idle or not, until it exits, and nothing else on the head connects to a
+// worker's port while it runs. When a worker goes away, the head's end sits
+// in CLOSE_WAIT until llama-server next talks to the worker and exits, so the
+// loss is seen before the exit, however soon the worker is back. A
+// connection in CLOSE_WAIT also proves the head had joined, even when both
+// happened between two checks. ggml-rpc-server never exits when the head
+// goes away; it waits for the next client.
+func watchHead(ctx context.Context, p *contract.Pool, log *rt.PoolLog) {
+	was, had := false, map[netip.AddrPort]bool{}
+	for rt.Sleep(ctx, 250*time.Millisecond) {
+		now := time.Now()
+		socks := rt.Sockets()
+		is := true
+		var left []netip.AddrPort
+		for _, peer := range p.Peers {
+			w := workerAddr(p, peer)
+			conn := slices.ContainsFunc(socks, func(s rt.Socket) bool {
+				return s.Remote == w && (s.State == rt.Established || s.State == rt.CloseWait)
+			})
+			closed := slices.ContainsFunc(socks, func(s rt.Socket) bool { return s.Remote == w && s.State == rt.CloseWait })
+			if closed && !had[w] {
+				left = append(left, w)
+			}
+			had[w], is = closed, is && conn
+		}
+		if is && !was {
+			log.Joined(now)
+		}
+		was = is
+		for range left {
+			log.Left()
+		}
+	}
+}
+
+func workerAddr(p *contract.Pool, peer contract.PoolPeer) netip.AddrPort {
+	a, _ := netip.ParseAddr(peer.Address)
+	return netip.AddrPortFrom(a, uint16(p.Port))
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hickoryflow/tender/internal/contract"
+	rt "github.com/hickoryflow/tender/internal/runtime"
 	"github.com/hickoryflow/tender/internal/runtime/supervise"
 )
 
@@ -46,8 +47,8 @@ func TestHeadArgsPutSharesInDeviceOrder(t *testing.T) {
 // TestRealPoolOverRPC runs a real two-rank pool on 127.0.0.1 with the pinned
 // llama.cpp CPU build: a worker ggml-rpc-server and a head llama-server
 // holding the tiny model's layers on it. The head waits for the worker
-// before it starts, and after the worker goes away the head waits again
-// rather than failing. It needs network access; -short skips it.
+// before it starts; a worker restart doesn't count as the head's crash; and
+// after the worker goes away the head waits again rather than failing. It needs network access; -short skips it.
 func TestRealPoolOverRPC(t *testing.T) {
 	if testing.Short() {
 		t.Skip("downloads llama.cpp and a model")
@@ -138,6 +139,28 @@ func TestRealPoolOverRPC(t *testing.T) {
 		t.Errorf("head args %q: want --device RPC0 --tensor-split 3 (the CPU build has no local GPU)", hargs)
 	}
 
+	// The worker restarts before the head's next request. That request
+	// fails and llama-server exits while the worker already answers again;
+	// the crash doesn't count, since the worker left during the head's run.
+	if err := worker.Unload(ctx, "tiny"); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.Load(ctx, wm); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond) // the head's watch polls every 250 ms
+	if base, ok := head.Endpoint("tiny"); ok {
+		quick := http.Client{Timeout: 10 * time.Second}
+		quick.Post(base+"/v1/completions", "application/json", strings.NewReader(`{"prompt":"x","max_tokens":2}`))
+	}
+	waitFor(t, "the head to crash", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.ContainsFunc(headEvents, func(e supervise.Event) bool { return e.Kind == supervise.EventCrashed })
+	})
+	waitFor(t, "the head to come back", func() bool { return head.Health(ctx, "tiny") == nil })
+	t.Logf("after the worker restarted: %q", complete(t, mustEndpoint(t, head), "Once upon a time"))
+
 	// The worker goes away. The head's next request fails and llama-server
 	// exits; it waits for the worker instead of using up its restarts.
 	if err := worker.Unload(ctx, "tiny"); err != nil {
@@ -190,5 +213,56 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// A head's crash doesn't count when a worker left after the head joined,
+// even though the worker is back by the time the head exits: llama-server
+// only notices a gone worker on its next request. The head's own end
+// closing first is its own crash, which counts.
+func TestHeadSeesWorkerLeave(t *testing.T) {
+	if _, err := os.Stat("/proc/net/tcp"); err != nil {
+		t.Skip("needs /proc/net/tcp")
+	}
+	for _, c := range []struct {
+		name     string
+		end      func(head, worker net.Conn)
+		wantLost bool
+	}{
+		{"worker leaves", func(_, worker net.Conn) { worker.Close() }, true},
+		{"head's own end closes", func(head, _ net.Conn) { head.Close() }, false},
+	} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		p := &contract.Pool{Role: contract.PoolHead, Rank: 0, Ranks: 2, Port: port, Address: "127.0.0.1",
+			Peers: []contract.PoolPeer{{Rank: 1, Address: "127.0.0.1"}}}
+		var log rt.PoolLog
+		ctx, cancel := context.WithCancel(context.Background())
+		start := time.Now()
+		go watchHead(ctx, p, &log)
+
+		head, err := net.Dial("tcp", ln.Addr().String()) // llama-server's connection
+		if err != nil {
+			t.Fatal(err)
+		}
+		worker, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second) // the watch polls every 250 ms
+		if log.Lost(start) {
+			t.Fatalf("%s: lost before anything left", c.name)
+		}
+		c.end(head, worker)
+		time.Sleep(time.Second)
+		if log.Lost(start) != c.wantLost {
+			t.Errorf("%s: lost = %v, want %v", c.name, log.Lost(start), c.wantLost)
+		}
+		cancel()
+		head.Close()
+		ln.Close()
 	}
 }

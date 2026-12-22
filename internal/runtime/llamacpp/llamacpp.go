@@ -53,6 +53,7 @@ type server struct {
 	args      []string
 	embedding bool
 	listen    string // a pool worker's link address and port; "" for llama-server
+	stopWatch func() // ends a pool head's watch (pool.go), if any
 }
 
 var _ rt.Adapter = (*Adapter)(nil)
@@ -351,17 +352,24 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 		return err
 	}
 	var ready func() bool
+	var lost func(time.Time) bool
+	stopWatch := func() {}
 	if p := m.Pool; p != nil {
 		if err := a.waitPeers(ctx, m.Model, p); err != nil {
 			return err
 		}
 		ready = func() bool { return a.peersReady(m.Model, p) }
+		log := &rt.PoolLog{}
+		wctx, stop := context.WithCancel(context.Background())
+		go watchHead(wctx, p, log)
+		lost, stopWatch = log.Lost, stop
 	}
-	proc, err := a.start(spec, m.Model, ready)
+	proc, err := a.start(spec, m.Model, ready, lost)
 	if err != nil {
+		stopWatch()
 		return err
 	}
-	s = &server{proc: proc, port: port, args: spec.Args, embedding: embedding}
+	s = &server{proc: proc, port: port, args: spec.Args, embedding: embedding, stopWatch: stopWatch}
 	a.mu.Lock()
 	a.procs[m.Model] = s
 	a.mu.Unlock()
@@ -373,10 +381,11 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 }
 
 // start supervises spec for model. ready, when set, holds back restarts
-// until it returns true (supervise.Options.Ready).
-func (a *Adapter) start(spec supervise.Spec, model string, ready func() bool) (*supervise.Process, error) {
+// until it returns true, and lost keeps a crash after a peer left from
+// counting (supervise.Options.Ready and Lost).
+func (a *Adapter) start(spec supervise.Spec, model string, ready func() bool, lost func(time.Time) bool) (*supervise.Process, error) {
 	opts := a.cfg.Supervise
-	opts.Ready = ready
+	opts.Ready, opts.Lost = ready, lost
 	opts.OnEvent = func(e supervise.Event) {
 		if a.cfg.OnEvent != nil {
 			a.cfg.OnEvent(model, e)
@@ -413,6 +422,9 @@ func (a *Adapter) Unload(ctx context.Context, model string) error {
 	a.mu.Unlock()
 	if s != nil {
 		s.proc.Stop()
+		if s.stopWatch != nil {
+			s.stopWatch()
+		}
 		return nil
 	}
 	spec, err := a.spec(model, "", nil)
@@ -439,6 +451,9 @@ func (a *Adapter) Detach() {
 	defer a.mu.Unlock()
 	for model, s := range a.procs {
 		s.proc.Detach()
+		if s.stopWatch != nil {
+			s.stopWatch()
+		}
 		delete(a.procs, model)
 	}
 }
