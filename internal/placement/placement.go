@@ -14,18 +14,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/hickoryflow/tender/internal/contract"
@@ -159,7 +156,7 @@ func (l *Loop) Loaded() []contract.LoadedModel {
 // PoolRanks lists this node's ranks of pooled models, for the heartbeat. A
 // head is waiting while its runtime waits for the other ranks to answer.
 // PeerReachable says whether each peer's link address answered just now (see
-// reachable).
+// runtime.Reachable).
 func (l *Loop) PoolRanks(ctx context.Context) []contract.PoolRank {
 	type rank struct {
 		r    contract.PoolRank
@@ -194,7 +191,7 @@ func (l *Loop) PoolRanks(ctx context.Context) []contract.PoolRank {
 			defer wg.Done()
 			ok := true
 			for _, peer := range ranks[i].pool.Peers {
-				ok = ok && reachable(ctx, ranks[i].pool.Address, peer.Address)
+				ok = ok && runtime.Reachable(ctx, ranks[i].pool.Address, peer.Address)
 			}
 			ranks[i].r.PeerReachable = &ok
 		}()
@@ -206,25 +203,6 @@ func (l *Loop) PoolRanks(ctx context.Context) []contract.PoolRank {
 	}
 	slices.SortFunc(out, func(a, b contract.PoolRank) int { return strings.Compare(a.Model, b.Model) })
 	return out
-}
-
-// reachable reports whether peer answers from the local link address. It
-// opens a TCP connection to port 9 (discard), which nothing on a pool member
-// serves: a refusal comes from the peer, so it proves the peer is up and
-// reachable over the link, while a timeout or unreachable route means it
-// isn't. It never touches a runtime's port, since ggml-rpc-server serves one
-// client at a time.
-func reachable(ctx context.Context, local, peer string) bool {
-	d := net.Dialer{Timeout: 2 * time.Second}
-	if ip := net.ParseIP(local); ip != nil {
-		d.LocalAddr = &net.TCPAddr{IP: ip}
-	}
-	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(peer, "9"))
-	if err == nil {
-		c.Close()
-		return true
-	}
-	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // isWorker reports whether m is a pool rank other than the head, which
@@ -585,8 +563,8 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 		links = l.cfg.Links()
 	}
 	for _, m := range add {
-		if m.Pool != nil && m.Runtime != contract.LlamaCpp {
-			return fmt.Sprintf("model %s is pooled across nodes on %s, which this Tender can't run yet", m.Model, m.Runtime), m.Model
+		if m.Pool != nil && m.Runtime == contract.MLX {
+			return fmt.Sprintf("model %s is pooled across nodes on %s, which pools only llamacpp and vllm", m.Model, m.Runtime), m.Model
 		}
 		if m.Pool != nil {
 			if reason := checkPool(m, links); reason != "" {

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/nvidia"
@@ -48,6 +49,9 @@ type Adapter struct {
 	cfg     Config
 	models  pyrt.Models
 	servers *pyrt.Servers
+
+	mu    sync.Mutex
+	pools map[string]*contract.Pool // pool ranks by model (pool.go)
 }
 
 var _ rt.Adapter = (*Adapter)(nil)
@@ -66,6 +70,7 @@ func New(cfg Config) *Adapter {
 			Runtime: "vllm", StateDir: filepath.Join(cfg.StateDir, "vllm"),
 			Supervise: cfg.Supervise, OnEvent: cfg.OnEvent,
 		},
+		pools: map[string]*contract.Pool{},
 	}
 }
 
@@ -222,6 +227,10 @@ func (a *Adapter) CheckModel(m contract.PlacedModel) error {
 
 // Load starts `vllm serve` for m and returns once it listens, which vLLM
 // does only after the weights are loaded and warmed up.
+//
+// A pool rank (pool.go) returns once it has joined the other ranks, and
+// waits for them for as long as ctx allows. The head then loads the model
+// while the placement loop waits for Health.
 func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	modelDir, err := a.models.Ready(m.Model)
 	if err != nil {
@@ -231,7 +240,8 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	if err != nil {
 		return fmt.Errorf("vllm: %w", err)
 	}
-	// The GPU share is the placement's memory over the GPU's total.
+	// The GPU share is the placement's memory over the GPU's total. A pool
+	// rank's memory is its own share of the model.
 	gpuUtil := ""
 	if marker.Accelerator == "cuda" {
 		total, err := gpuMemoryMB(ctx)
@@ -261,14 +271,49 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	if marker.Accelerator == "cpu" {
 		env = append(env, "VLLM_CPU_KVCACHE_SPACE="+strconv.Itoa(a.cfg.CPUKVCacheGB))
 	}
-	return a.servers.Load(ctx, m.Model, func(port int) (supervise.Spec, error) {
-		return supervise.Spec{
+	p := m.Pool
+	build := func(port int) (supervise.Spec, error) {
+		spec := supervise.Spec{
 			Path: filepath.Join(dir, "venv", "bin", "vllm"),
 			Args: serverArgs(modelDir, m.Model, port, m.Context, gpuUtil, m.ReasoningParser),
 			Env:  env,
 			Dir:  tmp,
-		}, nil
-	})
+		}
+		if p != nil {
+			spec.Args = append(spec.Args, poolArgs(p)...)
+		}
+		if p != nil && p.Role == contract.PoolHead {
+			spec.Path = filepath.Join(dir, "venv", "bin", "python")
+			spec.Args = append([]string{"-c", storeHost, p.Address, strconv.Itoa(p.Port)}, spec.Args...)
+		}
+		return spec, nil
+	}
+	a.mu.Lock()
+	if a.pools[m.Model] = p; p == nil {
+		delete(a.pools, m.Model)
+	}
+	a.mu.Unlock()
+	if p == nil {
+		return a.servers.Load(ctx, m.Model, build)
+	}
+	iface, err := poolInterface(p)
+	if err != nil {
+		return err
+	}
+	env = append(env, poolEnv(p, iface)...)
+	err = a.servers.LoadPool(ctx, m.Model, build, func() bool { return peersUp(p) }, func() bool { return joined(p) })
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("vllm: %s: the pool's other ranks did not join on port %d: %w", m.Model, p.Port, err)
+	}
+	return err
+}
+
+// Waiting reports whether a pool rank is waiting for the other ranks to join.
+func (a *Adapter) Waiting(model string) bool {
+	a.mu.Lock()
+	p := a.pools[model]
+	a.mu.Unlock()
+	return p != nil && !joined(p)
 }
 
 // tmpDir is the model's TMPDIR, where each vLLM launch leaves a small
@@ -286,6 +331,9 @@ func (a *Adapter) Unload(ctx context.Context, model string) error {
 	if err := a.servers.Unload(ctx, model); err != nil {
 		return err
 	}
+	a.mu.Lock()
+	delete(a.pools, model)
+	a.mu.Unlock()
 	if tmp, err := a.tmpDir(model); err == nil {
 		os.RemoveAll(tmp)
 	}
@@ -300,8 +348,18 @@ func (a *Adapter) Detach() { a.servers.Detach() }
 func (a *Adapter) LogFile(model string) string { return a.servers.LogFile(model) }
 
 // Health returns nil when GET /health answers 200; it answers 503 once the
-// engine has died.
+// engine has died. A pool worker serves no API, so it is healthy while it
+// runs and holds its place in the pool.
 func (a *Adapter) Health(ctx context.Context, model string) error {
+	a.mu.Lock()
+	p := a.pools[model]
+	a.mu.Unlock()
+	if p != nil && p.Role == contract.PoolWorker {
+		if _, ok := a.servers.Endpoint(model); !ok || !joined(p) {
+			return fmt.Errorf("vllm: %s pool worker is not running in its pool", model)
+		}
+		return nil
+	}
 	return a.servers.Health(ctx, model)
 }
 

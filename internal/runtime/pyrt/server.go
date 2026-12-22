@@ -52,6 +52,15 @@ func (s *Servers) LogFile(model string) string {
 // running, and returns once it accepts connections. build returns the process
 // spec for a port; its LogFile and PIDFile are filled in here.
 func (s *Servers) Load(ctx context.Context, model string, build func(port int) (supervise.Spec, error)) error {
+	return s.LoadPool(ctx, model, build, nil, nil)
+}
+
+// LoadPool is Load for one rank of a pooled model. ready, when set, holds a
+// restart after a crash until it returns true (supervise.Options.Ready).
+// joined, when set, replaces the wait for the port: LoadPool returns once the
+// server runs and joined returns true, since a rank joins its pool before it
+// loads the model, and a worker never listens on its port.
+func (s *Servers) LoadPool(ctx context.Context, model string, build func(port int) (supervise.Spec, error), ready, joined func() bool) error {
 	base, err := s.Files(model)
 	if err != nil {
 		return err
@@ -62,7 +71,7 @@ func (s *Servers) Load(ctx context.Context, model string, build func(port int) (
 	if cur != nil {
 		st := cur.proc.State()
 		if want, err := build(cur.port); err == nil && (st == supervise.Running || st == supervise.Restarting) && slices.Equal(cur.args, want.Args) {
-			return s.waitListening(ctx, cur)
+			return s.wait(ctx, cur, joined)
 		}
 		if err := s.Unload(ctx, model); err != nil {
 			return err
@@ -88,6 +97,7 @@ func (s *Servers) Load(ctx context.Context, model string, build func(port int) (
 	}
 	spec.LogFile, spec.PIDFile = base+".log", base+".pid"
 	opts := s.Supervise
+	opts.Ready = ready
 	opts.OnEvent = func(e supervise.Event) {
 		if s.OnEvent != nil {
 			s.OnEvent(model, e)
@@ -104,18 +114,24 @@ func (s *Servers) Load(ctx context.Context, model string, build func(port int) (
 	}
 	s.procs[model] = srv
 	s.mu.Unlock()
-	if err := s.waitListening(ctx, srv); err != nil {
+	if err := s.wait(ctx, srv, joined); err != nil {
 		s.Unload(context.Background(), model)
 		return fmt.Errorf("%s: %s: %w (log: %s)", s.Runtime, model, err, spec.LogFile)
 	}
 	return nil
 }
 
-func (s *Servers) waitListening(ctx context.Context, srv *server) error {
+// wait waits until the server accepts connections on its port or, when
+// joined is set, until joined returns true.
+func (s *Servers) wait(ctx context.Context, srv *server, joined func() bool) error {
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.port))
 	for {
 		if srv.proc.State() == supervise.Running {
-			if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+			if joined != nil {
+				if joined() {
+					return nil
+				}
+			} else if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
 				c.Close()
 				return nil
 			}

@@ -26,6 +26,8 @@ func unitPath(name string) string { return filepath.Join(unitDir, name+".service
 //     gives up after five starts in ten seconds.
 //   - KillMode=process signals only Tender on stop and restart, so the runtime
 //     processes it started keep serving and the next Tender adopts them.
+//   - LimitMEMLOCK=infinity lets a vLLM pool rank's NCCL pin the memory it
+//     registers with the RDMA device.
 func renderUnit(s Spec) string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
@@ -51,6 +53,7 @@ func renderUnit(s Spec) string {
 	b.WriteString("Restart=on-failure\n")
 	b.WriteString("RestartSec=5\n")
 	b.WriteString("KillMode=process\n")
+	b.WriteString("LimitMEMLOCK=infinity\n")
 	b.WriteString("TimeoutStopSec=60\n\n")
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=multi-user.target\n")

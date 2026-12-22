@@ -653,7 +653,7 @@ func run(args []string) error {
 		switch e.Kind {
 		case supervise.EventCrashed:
 			switch {
-			case e.Crashes == 0: // a pool head whose workers went away
+			case e.Crashes == 0: // a pool rank whose other ranks went away
 				n.ModelCrashed(model, fmt.Sprintf("runtime stopped because the pool's other ranks went away; restarting once they answer: %v", e.Err))
 			case e.Crashes < maxCrashes:
 				n.ModelCrashed(model, fmt.Sprintf("runtime crashed (%d of %d allowed); restarting: %v", e.Crashes, maxCrashes, e.Err))

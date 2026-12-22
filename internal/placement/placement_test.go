@@ -137,11 +137,15 @@ func TestFitPool(t *testing.T) {
 		}
 	}
 
-	// vLLM pools come later.
-	v := worker(nil)
+	// A vLLM worker splits tensors too, and downloads the whole 140000 MB
+	// model while holding only its 70000 MB share in memory.
+	v := worker(func(p *contract.Pool) { p.Split, p.TensorSplit = "tensor", nil })
 	v.Runtime = contract.VLLM
-	if reason, _ := l.fit(context.Background(), []contract.PlacedModel{v}, nil, nil, 0); !strings.Contains(reason, "can't run yet") {
-		t.Errorf("pooled vllm: reason %q, want a refusal", reason)
+	for disk, fits := range map[int64]bool{140000: true, 139999: false} {
+		res = Resources{MemTotalMB: 1 << 20, MemFreeMB: 77000, DiskFreeMB: disk}
+		if reason, _ := l.fit(context.Background(), []contract.PlacedModel{v}, nil, nil, 0); (reason == "") != fits {
+			t.Errorf("vllm worker, %d MB disk: reason %q, want fits = %v", disk, reason, fits)
+		}
 	}
 
 	// The floor is the rank's 70000 MB of weights plus 10%, not the whole

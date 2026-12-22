@@ -8,11 +8,15 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/hickoryflow/tender/internal/contract"
 )
@@ -110,4 +114,23 @@ func DeleteModelFiles(dir, model string) (freed int64, found bool, err error) {
 		}
 	}
 	return freed, found, nil
+}
+
+// Reachable reports whether peer answers from the local link address. It
+// opens a TCP connection to port 9 (discard), which nothing on a pool member
+// serves: a refusal comes from the peer, so it proves the peer is up and
+// reachable over the link, while a timeout or unreachable route means it
+// isn't. It never touches a runtime's port, since ggml-rpc-server serves one
+// client at a time.
+func Reachable(ctx context.Context, local, peer string) bool {
+	d := net.Dialer{Timeout: 2 * time.Second}
+	if ip := net.ParseIP(local); ip != nil {
+		d.LocalAddr = &net.TCPAddr{IP: ip}
+	}
+	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(peer, "9"))
+	if err == nil {
+		c.Close()
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
