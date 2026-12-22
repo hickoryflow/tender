@@ -383,3 +383,40 @@ func TestRestartWaitsForReady(t *testing.T) {
 		t.Fatalf("events %v, want %v", got, want)
 	}
 }
+
+// A crash doesn't count when Lost says a peer went away during that run,
+// even though Ready already says yes again; once nothing is lost, crashes
+// count and the process fails.
+func TestCrashAfterPeerLeftDoesNotCount(t *testing.T) {
+	var rec recorder
+	var mu sync.Mutex
+	left := time.Now().Add(time.Hour) // a peer leaves during every run
+	opts := Options{
+		MaxCrashes: 2, BaseBackoff: 10 * time.Millisecond,
+		Ready:   func() bool { return true },
+		Lost:    func(since time.Time) bool { mu.Lock(); defer mu.Unlock(); return left.After(since) },
+		OnEvent: rec.add,
+	}
+	p, err := Start(spec(t, t.TempDir(), "sleep 0.05; exit 3"), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	waitFor(t, "three crashes", func() bool { return len(rec.kinds()) >= 6 })
+	if p.State() == Failed {
+		t.Fatal("failed after crashes caused by a peer leaving")
+	}
+	mu.Lock()
+	left = time.Time{}
+	mu.Unlock()
+	select {
+	case <-p.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("never marked failed once crashes counted")
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if last := rec.events[len(rec.events)-1]; last.Kind != EventFailed || last.Crashes != 2 {
+		t.Errorf("last event %+v, want failed after 2 counted crashes", last)
+	}
+}

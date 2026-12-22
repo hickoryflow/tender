@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -51,7 +52,7 @@ type Adapter struct {
 	servers *pyrt.Servers
 
 	mu    sync.Mutex
-	pools map[string]*contract.Pool // pool ranks by model (pool.go)
+	pools map[string]*poolRank // pool ranks by model (pool.go)
 }
 
 var _ rt.Adapter = (*Adapter)(nil)
@@ -70,7 +71,7 @@ func New(cfg Config) *Adapter {
 			Runtime: "vllm", StateDir: filepath.Join(cfg.StateDir, "vllm"),
 			Supervise: cfg.Supervise, OnEvent: cfg.OnEvent,
 		},
-		pools: map[string]*contract.Pool{},
+		pools: map[string]*poolRank{},
 	}
 }
 
@@ -289,8 +290,11 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 		return spec, nil
 	}
 	a.mu.Lock()
-	if a.pools[m.Model] = p; p == nil {
+	r := a.pools[m.Model]
+	if r != nil && (p == nil || !reflect.DeepEqual(*r.p, *p)) {
+		r.stop()
 		delete(a.pools, m.Model)
+		r = nil
 	}
 	a.mu.Unlock()
 	if p == nil {
@@ -301,7 +305,19 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 		return err
 	}
 	env = append(env, poolEnv(p, iface)...)
-	err = a.servers.LoadPool(ctx, m.Model, build, func() bool { return peersUp(p) }, func() bool { return joined(p) })
+	if r == nil {
+		wctx, stop := context.WithCancel(context.Background())
+		r = &poolRank{p: p, stop: stop}
+		a.mu.Lock()
+		a.pools[m.Model] = r
+		a.mu.Unlock()
+		go r.watch(wctx)
+	}
+	err = a.servers.LoadPool(ctx, m.Model, build, pyrt.Rank{
+		Ready:  func() bool { return peersUp(p) },
+		Lost:   r.lost,
+		Joined: func() bool { return joined(p) },
+	})
 	if err != nil && ctx.Err() != nil {
 		return fmt.Errorf("vllm: %s: the pool's other ranks did not join on port %d: %w", m.Model, p.Port, err)
 	}
@@ -311,9 +327,9 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 // Waiting reports whether a pool rank is waiting for the other ranks to join.
 func (a *Adapter) Waiting(model string) bool {
 	a.mu.Lock()
-	p := a.pools[model]
+	r := a.pools[model]
 	a.mu.Unlock()
-	return p != nil && !joined(p)
+	return r != nil && !joined(r.p)
 }
 
 // tmpDir is the model's TMPDIR, where each vLLM launch leaves a small
@@ -332,7 +348,10 @@ func (a *Adapter) Unload(ctx context.Context, model string) error {
 		return err
 	}
 	a.mu.Lock()
-	delete(a.pools, model)
+	if r := a.pools[model]; r != nil {
+		r.stop()
+		delete(a.pools, model)
+	}
 	a.mu.Unlock()
 	if tmp, err := a.tmpDir(model); err == nil {
 		os.RemoveAll(tmp)
@@ -352,10 +371,10 @@ func (a *Adapter) LogFile(model string) string { return a.servers.LogFile(model)
 // runs and holds its place in the pool.
 func (a *Adapter) Health(ctx context.Context, model string) error {
 	a.mu.Lock()
-	p := a.pools[model]
+	r := a.pools[model]
 	a.mu.Unlock()
-	if p != nil && p.Role == contract.PoolWorker {
-		if _, ok := a.servers.Endpoint(model); !ok || !joined(p) {
+	if r != nil && r.p.Role == contract.PoolWorker {
+		if _, ok := a.servers.Endpoint(model); !ok || !joined(r.p) {
 			return fmt.Errorf("vllm: %s pool worker is not running in its pool", model)
 		}
 		return nil

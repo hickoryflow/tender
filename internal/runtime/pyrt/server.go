@@ -52,15 +52,25 @@ func (s *Servers) LogFile(model string) string {
 // running, and returns once it accepts connections. build returns the process
 // spec for a port; its LogFile and PIDFile are filled in here.
 func (s *Servers) Load(ctx context.Context, model string, build func(port int) (supervise.Spec, error)) error {
-	return s.LoadPool(ctx, model, build, nil, nil)
+	return s.LoadPool(ctx, model, build, Rank{})
 }
 
-// LoadPool is Load for one rank of a pooled model. ready, when set, holds a
-// restart after a crash until it returns true (supervise.Options.Ready).
-// joined, when set, replaces the wait for the port: LoadPool returns once the
-// server runs and joined returns true, since a rank joins its pool before it
-// loads the model, and a worker never listens on its port.
-func (s *Servers) LoadPool(ctx context.Context, model string, build func(port int) (supervise.Spec, error), ready, joined func() bool) error {
+// Rank is how LoadPool runs one rank of a pooled model.
+type Rank struct {
+	// Ready and Lost are supervise.Options.Ready and Lost: a restart waits
+	// for Ready, and a crash doesn't count while Ready is false or after
+	// Lost says a peer went away.
+	Ready func() bool
+	Lost  func(since time.Time) bool
+	// Joined replaces the wait for the port: LoadPool returns once the
+	// server runs and Joined returns true, since a rank joins its pool before
+	// it loads the model, and a worker never listens on its port.
+	Joined func() bool
+}
+
+// LoadPool is Load for one rank of a pooled model.
+func (s *Servers) LoadPool(ctx context.Context, model string, build func(port int) (supervise.Spec, error), rank Rank) error {
+	joined := rank.Joined
 	base, err := s.Files(model)
 	if err != nil {
 		return err
@@ -97,7 +107,7 @@ func (s *Servers) LoadPool(ctx context.Context, model string, build func(port in
 	}
 	spec.LogFile, spec.PIDFile = base+".log", base+".pid"
 	opts := s.Supervise
-	opts.Ready = ready
+	opts.Ready, opts.Lost = rank.Ready, rank.Lost
 	opts.OnEvent = func(e supervise.Event) {
 		if s.OnEvent != nil {
 			s.OnEvent(model, e)

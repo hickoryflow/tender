@@ -16,8 +16,10 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hickoryflow/tender/internal/contract"
@@ -148,41 +150,163 @@ func peersUp(p *contract.Pool) bool {
 	return true
 }
 
+// poolRank is a rank this node runs, with the recent times it joined its
+// pool and a peer went away (watch).
+type poolRank struct {
+	p    *contract.Pool
+	stop context.CancelFunc
+
+	mu           sync.Mutex
+	joins, lefts []time.Time
+}
+
+// lost reports whether a peer went away after this rank's process, started
+// at since, first joined its pool (supervise.Options.Lost). A running vLLM
+// never forms a pool twice, so that loss ends the run whenever it is noticed,
+// while a loss before the run joined, such as the old head's while a
+// restarted worker was still starting, doesn't.
+func (r *poolRank) lost(since time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	i := slices.IndexFunc(r.joins, func(t time.Time) bool { return !t.Before(since) })
+	return i >= 0 && slices.ContainsFunc(r.lefts, func(t time.Time) bool { return t.After(r.joins[i]) })
+}
+
+// record appends t to times, keeping the last 32.
+func (r *poolRank) record(times *[]time.Time, t time.Time) {
+	r.mu.Lock()
+	*times = append(*times, t)
+	if len(*times) > 32 {
+		*times = (*times)[1:]
+	}
+	r.mu.Unlock()
+}
+
+func (r *poolRank) peerLeft() { r.record(&r.lefts, time.Now()) }
+
+// watch records when a peer goes away, until ctx ends, so a rank that exits
+// because of it doesn't count the crash, even when the peer is back before
+// the rank's own exit is noticed. Rank 0 serves the store, and its peers'
+// store connections end when their ranks do, while it still listens. A
+// worker can't tell its own store connection from its vLLM's ending, so it
+// holds one of its own, a canary that only the head's end or the link
+// (TCP keepalive) can break. The canary comes from the pool's port on the
+// worker's address, which no vLLM connection can use while it is bound, so
+// joined and the head's watch tell it apart (vllmConn).
+func (r *poolRank) watch(ctx context.Context) {
+	p := r.p
+	go func() {
+		was := false
+		for sleep(ctx, 250*time.Millisecond) {
+			now := time.Now() // before the read, so a join never follows a loss it missed
+			is := joined(p)
+			if is && !was {
+				r.record(&r.joins, now)
+			}
+			was = is
+		}
+	}()
+	store := net.JoinHostPort(headAddress(p), strconv.Itoa(p.Port))
+	if p.Role == contract.PoolWorker {
+		d := net.Dialer{
+			LocalAddr:       &net.TCPAddr{IP: net.ParseIP(p.Address), Port: p.Port},
+			KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 5 * time.Second, Interval: 2 * time.Second, Count: 3},
+		}
+		for ctx.Err() == nil {
+			c, err := d.DialContext(ctx, "tcp", store)
+			if err != nil {
+				sleep(ctx, time.Second)
+				continue
+			}
+			// Closing first must not leave the fixed port in TIME_WAIT.
+			stop := context.AfterFunc(ctx, func() { c.(*net.TCPConn).SetLinger(0); c.Close() })
+			c.Read(make([]byte, 1)) // the store never writes to it
+			stop()
+			c.Close()
+			if ctx.Err() == nil {
+				r.peerLeft()
+			}
+		}
+		return
+	}
+	addr, _ := netip.ParseAddrPort(store)
+	had := map[string]bool{}
+	// Every 250 ms, so a peer leaving is seen before the head's own exit
+	// takes its store with it.
+	for sleep(ctx, 250*time.Millisecond) {
+		socks := sockets()
+		listening := slices.ContainsFunc(socks, func(s sock) bool { return s.state == listen && s.local == addr })
+		for _, peer := range p.Peers {
+			now := slices.ContainsFunc(socks, func(s sock) bool { return vllmConn(p, addr, s, peer.Address) })
+			if had[peer.Address] && !now && listening {
+				r.peerLeft()
+			}
+			had[peer.Address] = now
+		}
+	}
+}
+
+// sleep waits d and reports whether ctx is still live.
+func sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
 // joined reports whether this rank has joined its pool, from the kernel's
 // socket table: a worker holds a connection to the head's store for as long
 // as it runs, and the head has one from every peer's address.
 func joined(p *contract.Pool) bool {
-	conns := established()
+	socks := sockets()
 	head, err := netip.ParseAddr(headAddress(p))
 	if err != nil {
 		return false
 	}
 	store := netip.AddrPortFrom(head, uint16(p.Port))
 	if p.Role == contract.PoolWorker {
-		for _, c := range conns {
-			if c[1] == store {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(socks, func(s sock) bool { return vllmConn(p, store, s, "") })
 	}
 	for _, peer := range p.Peers {
-		ok := false
-		for _, c := range conns {
-			ok = ok || (c[0] == store && c[1].Addr().String() == peer.Address)
-		}
-		if !ok {
+		if !slices.ContainsFunc(socks, func(s sock) bool { return vllmConn(p, store, s, peer.Address) }) {
 			return false
 		}
 	}
 	return true
 }
 
-// established lists the local and remote ends of this host's established
-// TCP connections, from /proc/net/tcp and tcp6. torch's store clients use
-// IPv6 sockets with IPv4-mapped addresses, which are unmapped here.
-func established() [][2]netip.AddrPort {
-	var out [][2]netip.AddrPort
+// vllmConn reports whether s is a vLLM rank's connection to the store:
+// established, and not from the pool's port, which a worker's canary holds.
+// On the head it must come from peer; on a worker, from this host.
+func vllmConn(p *contract.Pool, store netip.AddrPort, s sock, peer string) bool {
+	from, to := s.local, s.remote
+	if p.Role == contract.PoolHead {
+		from, to = s.remote, s.local
+		if from.Addr().String() != peer {
+			return false
+		}
+	}
+	return s.state == established && to == store && from.Port() != uint16(p.Port)
+}
+
+// sock is a TCP socket from /proc/net/tcp or tcp6, in the kernel's state
+// code. torch's store clients use IPv6 sockets with IPv4-mapped addresses,
+// which are unmapped here.
+type sock struct {
+	local, remote netip.AddrPort
+	state         string
+}
+
+const (
+	established = "01"
+	listen      = "0A"
+)
+
+// sockets lists this host's TCP sockets.
+func sockets() []sock {
+	var out []sock
 	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
 		f, err := os.Open(name)
 		if err != nil {
@@ -191,13 +315,13 @@ func established() [][2]netip.AddrPort {
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {
 			fields := strings.Fields(sc.Text())
-			if len(fields) < 4 || fields[3] != "01" { // 01 is ESTABLISHED
+			if len(fields) < 4 {
 				continue
 			}
 			local, ok1 := procAddr(fields[1])
 			remote, ok2 := procAddr(fields[2])
 			if ok1 && ok2 {
-				out = append(out, [2]netip.AddrPort{local, remote})
+				out = append(out, sock{local, remote, fields[3]})
 			}
 		}
 		f.Close()

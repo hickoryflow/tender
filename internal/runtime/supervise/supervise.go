@@ -78,6 +78,11 @@ type Options struct {
 	// few seconds.
 	Ready      func() bool
 	ReadyEvery time.Duration
+	// Lost, when set, says whether something the process needs went away
+	// since the given time, when the process started. A crash after that
+	// doesn't count toward MaxCrashes either, even when the peer is already
+	// back by the time the process exits, as a pool rank's often is.
+	Lost func(since time.Time) bool
 	// OnEvent, when set, receives every lifecycle event. It is called from
 	// the supervising goroutine and must not block.
 	OnEvent func(Event)
@@ -216,7 +221,7 @@ func (p *Process) supervise(exited <-chan error) {
 			if live {
 				killGroup(p.PID())
 			}
-			ready := p.opts.Ready == nil || p.opts.Ready()
+			ready := (p.opts.Ready == nil || p.opts.Ready()) && (p.opts.Lost == nil || !p.opts.Lost(startedAt))
 			p.mu.Lock()
 			if time.Since(startedAt) >= p.opts.StableAfter {
 				p.crashes = 0
