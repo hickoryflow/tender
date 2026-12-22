@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -414,7 +415,7 @@ func (g *progressGate) pass(done, total int64, now time.Time) bool {
 func same(a, b contract.PlacedModel) bool {
 	return a.Runtime == b.Runtime && a.RuntimeVersion == b.RuntimeVersion &&
 		strings.EqualFold(a.SHA256, b.SHA256) && a.Context == b.Context &&
-		a.ReasoningParser == b.ReasoningParser
+		a.ReasoningParser == b.ReasoningParser && reflect.DeepEqual(a.Pool, b.Pool)
 }
 
 // memNeedMB is the memory a model needs: its MemoryMB, but never less than its
@@ -441,6 +442,9 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 		return "", ""
 	}
 	for _, m := range add {
+		if m.Pool != nil {
+			return fmt.Sprintf("model %s is pooled across nodes, which this Tender can't run yet", m.Model), m.Model
+		}
 		if l.adapters[m.Runtime] == nil {
 			return fmt.Sprintf("model %s needs runtime %s, which this node does not support", m.Model, m.Runtime), m.Model
 		}

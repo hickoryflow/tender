@@ -80,6 +80,14 @@ func TestFitMemory(t *testing.T) {
 		}
 	}
 
+	// Until pool modes ship, a pooled model is refused however much memory is free.
+	res = Resources{MemTotalMB: 1 << 20, MemFreeMB: 1 << 20}
+	pooled := pm("p", 10, 0)
+	pooled.Pool = &contract.Pool{Role: contract.PoolHead, Ranks: 2, Split: "layer"}
+	if reason, about := l.fit(context.Background(), add(pooled), nil, nil, 0); !strings.Contains(reason, "pooled") || about != "p" {
+		t.Errorf("pooled model: reason %q about %q, want a refusal about p", reason, about)
+	}
+
 	// A refusal of two additions together is about neither.
 	res = Resources{MemTotalMB: 16384, MemFreeMB: 14000}
 	if reason, about := l.fit(context.Background(), add(pm("a", 8000, 0), pm("b", 8000, 0)), nil, nil, 0); reason == "" || about != "" {

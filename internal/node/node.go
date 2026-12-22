@@ -303,6 +303,7 @@ func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 		QueueDepth:       n.proxy.QueueDepth(),
 		PlacementVersion: n.loop.Applied(),
 		Draining:         n.proxy.Draining(),
+		Links:            ReadLinks("/sys"),
 	}
 	failed := map[contract.RuntimeName]bool{}
 	for _, m := range hb.ModelsLoaded {

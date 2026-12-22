@@ -35,6 +35,7 @@ func ReadHardware(modelDir string) contract.Hardware {
 	if hw.Accelerator == "nvidia" {
 		hw.GPUMemoryTotalMB, hw.GPUMemoryFreeMB = NvidiaMemory()
 		hw.GPUUtilizationPercent = nvidiaUtilization()
+		hw.GPUName = nvidiaName()
 	}
 	var st syscall.Statfs_t
 	if syscall.Statfs(modelDir, &st) == nil {
@@ -69,6 +70,24 @@ func NvidiaMemory() (total, free int64) {
 		}
 	}
 	return total, free
+}
+
+// nvidiaName is the first GPU's name, such as "NVIDIA GB10", or "".
+func nvidiaName() string {
+	smi := nvidia.SMI()
+	if smi == "" {
+		return ""
+	}
+	out, err := exec.Command(smi, "--query-gpu=name", "--format=csv,noheader").Output()
+	if err != nil {
+		return ""
+	}
+	name, _, _ := strings.Cut(string(out), "\n")
+	name = strings.TrimSpace(name)
+	if len(name) > 200 {
+		name = name[:200]
+	}
+	return name
 }
 
 // nvidiaUtilization averages utilization.gpu over the GPUs nvidia-smi lists,

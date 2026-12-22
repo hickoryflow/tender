@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.11.0"
+const ContractVersion = "1.12.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -46,6 +46,35 @@ type Heartbeat struct {
 	QueueDepth       int             `json:"queue_depth"`
 	PlacementVersion int64           `json:"placement_version"`
 	Draining         bool            `json:"draining,omitempty"`
+	Links            []Link          `json:"links,omitempty"`
+	PoolRanks        []PoolRank      `json:"pool_ranks,omitempty"`
+}
+
+// Link is a network interface backed by an RDMA device, such as a DGX
+// Spark's ConnectX-7 port, that a pool can run over.
+type Link struct {
+	Interface   string   `json:"interface"`
+	Address     string   `json:"address,omitempty"` // IPv4 with prefix length
+	RDMADevices []string `json:"rdma_devices,omitempty"`
+	SpeedMbps   int64    `json:"speed_mbps,omitempty"`
+	Up          bool     `json:"up"`
+}
+
+type PoolRole string
+
+const (
+	PoolHead   PoolRole = "head"
+	PoolWorker PoolRole = "worker"
+)
+
+// PoolRank is this node's rank of a pooled model, for the heartbeat.
+type PoolRank struct {
+	Model         string      `json:"model"`
+	Runtime       RuntimeName `json:"runtime"`
+	Role          PoolRole    `json:"role"`
+	Rank          int         `json:"rank"`
+	State         string      `json:"state"` // waiting, loading, ready or failed
+	PeerReachable *bool       `json:"peer_reachable,omitempty"`
 }
 
 type Hardware struct {
@@ -60,7 +89,8 @@ type Hardware struct {
 	GPUMemoryFreeMB  int64  `json:"gpu_memory_free_mb,omitempty"`
 	Arch             string `json:"arch,omitempty"`
 	// GPUUtilizationPercent is a pointer so that an idle GPU still reports 0.
-	GPUUtilizationPercent *int `json:"gpu_utilization_percent,omitempty"`
+	GPUUtilizationPercent *int   `json:"gpu_utilization_percent,omitempty"`
+	GPUName               string `json:"gpu_name,omitempty"`
 }
 
 type RuntimeStatus struct {
@@ -130,6 +160,29 @@ type PlacedModel struct {
 	MemoryMB       int64            `json:"memory_mb"`
 	// ReasoningParser is vLLM's --reasoning-parser, for vllm models only.
 	ReasoningParser string `json:"reasoning_parser,omitempty"`
+	// Pool is set when this node runs one rank of a model pooled across nodes.
+	Pool *Pool `json:"pool,omitempty"`
+}
+
+// Pool is this node's part of a pooled model: its rank and how to reach the
+// other ranks over the direct link.
+type Pool struct {
+	Role        PoolRole   `json:"role"`
+	Rank        int        `json:"rank"`
+	Ranks       int        `json:"ranks"`
+	Port        int        `json:"port"`
+	Interface   string     `json:"interface,omitempty"`
+	Address     string     `json:"address"`
+	RDMADevices []string   `json:"rdma_devices,omitempty"`
+	Peers       []PoolPeer `json:"peers"`
+	Split       string     `json:"split"` // tensor or layer
+	TensorSplit []float64  `json:"tensor_split,omitempty"`
+	WeightsMB   int64      `json:"weights_mb"`
+}
+
+type PoolPeer struct {
+	Rank    int    `json:"rank"`
+	Address string `json:"address"`
 }
 
 // RuntimeArchive is one upstream runtime archive in Roundhouse's cache.
