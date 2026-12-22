@@ -40,9 +40,11 @@ type Config struct {
 
 // Adapter implements runtime.Adapter for llama.cpp.
 type Adapter struct {
-	cfg   Config
-	mu    sync.Mutex
-	procs map[string]*server
+	cfg     Config
+	mu      sync.Mutex
+	procs   map[string]*server
+	waiting map[string]bool     // pooled heads waiting for their workers
+	devices map[string][]string // local GPUs per llama-server binary
 }
 
 type server struct {
@@ -50,6 +52,7 @@ type server struct {
 	port      int
 	args      []string
 	embedding bool
+	listen    string // a pool worker's link address and port; "" for llama-server
 }
 
 var _ rt.Adapter = (*Adapter)(nil)
@@ -58,7 +61,7 @@ func New(cfg Config) *Adapter {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
 	}
-	return &Adapter{cfg: cfg, procs: map[string]*server{}}
+	return &Adapter{cfg: cfg, procs: map[string]*server{}, waiting: map[string]bool{}, devices: map[string][]string{}}
 }
 
 func (a *Adapter) Name() contract.RuntimeName { return contract.LlamaCpp }
@@ -287,19 +290,40 @@ func (a *Adapter) spec(model, version string, args []string) (supervise.Spec, er
 // Load starts llama-server for m, or adopts the one a previous Tender left
 // running, and returns once it accepts connections. The model may still be
 // loading then; Health reports when it is ready.
+//
+// A pool worker runs ggml-rpc-server instead (see pool.go). A pool head first
+// waits until its workers answer, for as long as ctx allows, and adds them as
+// devices.
 func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
+	if m.Pool != nil && m.Pool.Role == contract.PoolWorker {
+		return a.loadWorker(ctx, m)
+	}
 	path, err := a.modelPath(m)
 	if err != nil {
 		return err
 	}
 	embedding := isEmbeddingModel(path)
+	args := func(port int) []string { return serverArgs(path, m.Model, port, m.Context, embedding) }
+	if m.Pool != nil {
+		spec, err := a.spec(m.Model, m.RuntimeVersion, nil)
+		if err != nil {
+			return err
+		}
+		local, err := a.localDevices(ctx, spec)
+		if err != nil {
+			return err
+		}
+		args = func(port int) []string {
+			return append(serverArgs(path, m.Model, port, m.Context, embedding), headArgs(m.Pool, local)...)
+		}
+	}
 
 	a.mu.Lock()
 	s := a.procs[m.Model]
 	a.mu.Unlock()
 	if s != nil {
 		st := s.proc.State()
-		if (st == supervise.Running || st == supervise.Restarting) && slices.Equal(s.args, serverArgs(path, m.Model, s.port, m.Context, embedding)) {
+		if (st == supervise.Running || st == supervise.Restarting) && slices.Equal(s.args, args(s.port)) {
 			return waitListening(ctx, s)
 		}
 		if err := a.Unload(ctx, m.Model); err != nil {
@@ -322,23 +346,22 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 			return err
 		}
 	}
-	args := serverArgs(path, m.Model, port, m.Context, embedding)
-	spec, err := a.spec(m.Model, m.RuntimeVersion, args)
+	spec, err := a.spec(m.Model, m.RuntimeVersion, args(port))
 	if err != nil {
 		return err
 	}
-	opts := a.cfg.Supervise
-	model := m.Model
-	opts.OnEvent = func(e supervise.Event) {
-		if a.cfg.OnEvent != nil {
-			a.cfg.OnEvent(model, e)
+	var ready func() bool
+	if p := m.Pool; p != nil {
+		if err := a.waitPeers(ctx, m.Model, p); err != nil {
+			return err
 		}
+		ready = func() bool { return a.peersReady(m.Model, p) }
 	}
-	proc, err := supervise.Start(spec, opts)
+	proc, err := a.start(spec, m.Model, ready)
 	if err != nil {
 		return err
 	}
-	s = &server{proc: proc, port: port, args: args, embedding: embedding}
+	s = &server{proc: proc, port: port, args: spec.Args, embedding: embedding}
 	a.mu.Lock()
 	a.procs[m.Model] = s
 	a.mu.Unlock()
@@ -347,6 +370,19 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 		return fmt.Errorf("llamacpp: %s: %w (log: %s)", m.Model, err, spec.LogFile)
 	}
 	return nil
+}
+
+// start supervises spec for model. ready, when set, holds back restarts
+// until it returns true (supervise.Options.Ready).
+func (a *Adapter) start(spec supervise.Spec, model string, ready func() bool) (*supervise.Process, error) {
+	opts := a.cfg.Supervise
+	opts.Ready = ready
+	opts.OnEvent = func(e supervise.Event) {
+		if a.cfg.OnEvent != nil {
+			a.cfg.OnEvent(model, e)
+		}
+	}
+	return supervise.Start(spec, opts)
 }
 
 func waitListening(ctx context.Context, s *server) error {
@@ -408,8 +444,19 @@ func (a *Adapter) Detach() {
 }
 
 // Health returns nil once llama-server reports the model loaded. It answers
-// 503 while the model is still loading.
+// 503 while the model is still loading. A pool worker is healthy while its
+// ggml-rpc-server runs and listens; nothing connects to check, since that
+// would take the head's place.
 func (a *Adapter) Health(ctx context.Context, model string) error {
+	a.mu.Lock()
+	s := a.procs[model]
+	a.mu.Unlock()
+	if s != nil && s.listen != "" {
+		if s.proc.State() != supervise.Running || !listening(s.listen) {
+			return fmt.Errorf("llamacpp: %s pool worker is not listening on %s", model, s.listen)
+		}
+		return nil
+	}
 	base, ok := a.Endpoint(model)
 	if !ok {
 		return fmt.Errorf("llamacpp: %s is not loaded", model)
@@ -447,7 +494,7 @@ func (a *Adapter) Endpoint(model string) (string, bool) {
 	a.mu.Lock()
 	s := a.procs[model]
 	a.mu.Unlock()
-	if s == nil {
+	if s == nil || s.listen != "" {
 		return "", false
 	}
 	if st := s.proc.State(); st != supervise.Running && st != supervise.Restarting {

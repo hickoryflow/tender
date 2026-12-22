@@ -70,6 +70,14 @@ type Options struct {
 	MaxBackoff  time.Duration // longest wait between restarts [30s]
 	StableAfter time.Duration // a run this long resets the crash count [10m]
 	StopTimeout time.Duration // wait after SIGTERM before SIGKILL [10s]
+	// Ready, when set, says whether the process can start now, such as
+	// whether every peer it needs answers. After a crash the process restarts
+	// only once Ready returns true, checked every ReadyEvery [2s], and a crash
+	// while Ready is false doesn't count toward MaxCrashes, since the process
+	// crashed because something it needs went away. Ready must return within a
+	// few seconds.
+	Ready      func() bool
+	ReadyEvery time.Duration
 	// OnEvent, when set, receives every lifecycle event. It is called from
 	// the supervising goroutine and must not block.
 	OnEvent func(Event)
@@ -120,6 +128,9 @@ func Start(spec Spec, opts Options) (*Process, error) {
 	}
 	if opts.StopTimeout <= 0 {
 		opts.StopTimeout = 10 * time.Second
+	}
+	if opts.ReadyEvery <= 0 {
+		opts.ReadyEvery = 2 * time.Second
 	}
 	p := &Process{
 		spec:    spec,
@@ -200,33 +211,41 @@ func (p *Process) supervise(exited <-chan error) {
 		startedAt := time.Now()
 		select {
 		case err := <-exited:
+			// Children of the dead process, such as vLLM's engine core,
+			// keep its process group and would hold their memory forever.
+			if live {
+				killGroup(p.PID())
+			}
+			ready := p.opts.Ready == nil || p.opts.Ready()
 			p.mu.Lock()
 			if time.Since(startedAt) >= p.opts.StableAfter {
 				p.crashes = 0
 			}
-			p.crashes++
+			if ready {
+				p.crashes++
+			}
 			crashes, pid := p.crashes, p.pid
 			p.mu.Unlock()
-			// Children of the dead process, such as vLLM's engine core,
-			// keep its process group and would hold their memory forever.
-			if live {
-				killGroup(pid)
-			}
 			p.emit(Event{Kind: EventCrashed, PID: pid, Crashes: crashes, Err: err})
 			if crashes >= p.opts.MaxCrashes {
 				p.finish(Failed, Event{Kind: EventFailed, PID: pid, Crashes: crashes, Err: err})
 				return
 			}
 			p.setState(Restarting)
-			backoff := min(p.opts.BaseBackoff<<(crashes-1), p.opts.MaxBackoff)
-			select {
-			case <-time.After(backoff):
-			case <-p.quit:
-				p.finish(Stopped, Event{Kind: EventStopped, PID: pid})
-				return
-			case <-p.release:
-				p.setState(Detached)
-				return
+			backoff := min(p.opts.BaseBackoff<<max(crashes-1, 0), p.opts.MaxBackoff)
+			for wait := backoff; ; wait = p.opts.ReadyEvery {
+				select {
+				case <-time.After(wait):
+				case <-p.quit:
+					p.finish(Stopped, Event{Kind: EventStopped, PID: pid})
+					return
+				case <-p.release:
+					p.setState(Detached)
+					return
+				}
+				if p.opts.Ready == nil || p.opts.Ready() {
+					break
+				}
 			}
 			newPID, ch, err := p.launch()
 			if err != nil {

@@ -47,3 +47,4 @@ Pasting the line on a computer that is still connected only updates Tender. It k
 - **If a model crashes**, Tender starts it again by itself. If it keeps crashing, Tender stops trying and tells your admin.
 - **Restarts are fine.** After a restart or a power cut, Tender starts again and brings back the same models.
 - **If Roundhouse goes down**, the computer keeps running the models it already has.
+- **Two computers can share one big model.** Your admin can pair two computers that are joined by a direct cable, such as two DGX Sparks, so each holds half of a model too big for either one. `tender status` then shows a **Pool** line for that model. If one of the two computers is off or the cable is out, the shared model stops until both are back, and it starts again by itself. Other models on each computer keep working.

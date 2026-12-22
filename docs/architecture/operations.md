@@ -60,6 +60,7 @@ The service uses systemd on Linux and WSL and launchd on macOS, restarts on fail
 | Status socket, for `tender status` (any user) | `/run/tender/status.sock` | `/var/run/tender/status.sock` |
 | Control socket, for `drain`, `undrain` and `leave` (root only) | `/run/tender/control.sock` | `/var/run/tender/control.sock` |
 | Runtime process logs and pid files | `<data>/llamacpp/` | same |
+| Tensors a llama.cpp pool worker caches, deleted when the node runs no worker rank | `<model_dir>/.rpc-cache/` | same |
 | Update in progress | `<data>/update.json` | same |
 | Watchdog's log | `journalctl -u tender-update-watchdog` | `/Library/Logs/Tender/tender-update-watchdog.log` |
 | Previous binary, kept for rollback | `<binary>.previous`, next to the installed `tender` | same |

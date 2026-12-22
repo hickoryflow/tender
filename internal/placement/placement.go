@@ -14,15 +14,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hickoryflow/tender/internal/contract"
@@ -49,6 +52,9 @@ type Config struct {
 	Resources func() Resources
 	// DiskLimitMB caps the total size of model files; 0 means no cap.
 	DiskLimitMB int64
+	// Links lists the node's RDMA-backed links, which a pooled model's
+	// address and interface must be on. Nil means none.
+	Links func() []contract.Link
 	// State is the loaded state file; the loop updates its Placement and
 	// Models and saves it to StateFile after each applied placement.
 	State     *state.State
@@ -138,6 +144,9 @@ func (l *Loop) Loaded() []contract.LoadedModel {
 	defer l.mu.Unlock()
 	out := []contract.LoadedModel{}
 	for name, m := range l.models {
+		if isWorker(m.spec) {
+			continue // a worker serves no requests, so nothing may route to it
+		}
 		out = append(out, contract.LoadedModel{
 			Model: name, Runtime: m.spec.Runtime, Context: m.spec.Context,
 			TokensPerSecond: m.tps, State: m.state,
@@ -147,13 +156,96 @@ func (l *Loop) Loaded() []contract.LoadedModel {
 	return out
 }
 
+// PoolRanks lists this node's ranks of pooled models, for the heartbeat. A
+// head is waiting while its runtime waits for the other ranks to answer.
+// PeerReachable says whether each peer's link address answered just now (see
+// reachable).
+func (l *Loop) PoolRanks(ctx context.Context) []contract.PoolRank {
+	type rank struct {
+		r    contract.PoolRank
+		pool *contract.Pool
+	}
+	var ranks []rank
+	l.mu.Lock()
+	for name, m := range l.models {
+		p := m.spec.Pool
+		if p == nil {
+			continue
+		}
+		r := contract.PoolRank{Model: name, Runtime: m.spec.Runtime, Role: p.Role, Rank: p.Rank}
+		switch m.state {
+		case contract.StateFailed:
+			r.State = "failed"
+		case contract.StateLoading:
+			r.State = "loading"
+			if w, ok := l.adapters[m.spec.Runtime].(interface{ Waiting(string) bool }); ok && w.Waiting(name) {
+				r.State = "waiting"
+			}
+		default: // ready, or draining before it unloads
+			r.State = "ready"
+		}
+		ranks = append(ranks, rank{r, p})
+	}
+	l.mu.Unlock()
+	var wg sync.WaitGroup
+	for i := range ranks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok := true
+			for _, peer := range ranks[i].pool.Peers {
+				ok = ok && reachable(ctx, ranks[i].pool.Address, peer.Address)
+			}
+			ranks[i].r.PeerReachable = &ok
+		}()
+	}
+	wg.Wait()
+	out := []contract.PoolRank{}
+	for _, r := range ranks {
+		out = append(out, r.r)
+	}
+	slices.SortFunc(out, func(a, b contract.PoolRank) int { return strings.Compare(a.Model, b.Model) })
+	return out
+}
+
+// reachable reports whether peer answers from the local link address. It
+// opens a TCP connection to port 9 (discard), which nothing on a pool member
+// serves: a refusal comes from the peer, so it proves the peer is up and
+// reachable over the link, while a timeout or unreachable route means it
+// isn't. It never touches a runtime's port, since ggml-rpc-server serves one
+// client at a time.
+func reachable(ctx context.Context, local, peer string) bool {
+	d := net.Dialer{Timeout: 2 * time.Second}
+	if ip := net.ParseIP(local); ip != nil {
+		d.LocalAddr = &net.TCPAddr{IP: ip}
+	}
+	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(peer, "9"))
+	if err == nil {
+		c.Close()
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// isWorker reports whether m is a pool rank other than the head, which
+// serves no requests and runs no test prompt.
+func isWorker(m contract.PlacedModel) bool {
+	return m.Pool != nil && m.Pool.Role == contract.PoolWorker
+}
+
+// noDownload reports whether m's rank skips the download: a llama.cpp worker
+// gets its tensors from the head over the link.
+func noDownload(m contract.PlacedModel) bool {
+	return isWorker(m) && m.Runtime == contract.LlamaCpp
+}
+
 // Endpoint is the proxy's lookup: the local base URL of a model that is ready
 // or draining. A draining model stays routable so the proxy can answer 503
 // for it while its running requests finish.
 func (l *Loop) Endpoint(name string) (string, bool) {
 	l.mu.Lock()
 	m := l.models[name]
-	ok := m != nil && (m.state == contract.StateReady || m.state == contract.StateDraining)
+	ok := m != nil && (m.state == contract.StateReady || m.state == contract.StateDraining) && !isWorker(m.spec)
 	var ad runtime.Adapter
 	if ok {
 		ad = l.adapters[m.spec.Runtime]
@@ -211,7 +303,9 @@ func (l *Loop) ModelRestarted(name string) {
 		case !cur:
 		case err == nil:
 			l.cfg.Logger.Info("placement: ready again after a runtime crash", "model", name)
-			l.report(contract.Event{Type: contract.EventReady, Model: name, Runtime: spec.Runtime, TokensPerSecond: tps})
+			if !isWorker(spec) { // only a pool's head reports ready
+				l.report(contract.Event{Type: contract.EventReady, Model: name, Runtime: spec.Runtime, TokensPerSecond: tps})
+			}
 		default:
 			l.ModelFailed(name, "not healthy after a runtime restart: "+err.Error())
 			_ = ad.Unload(context.Background(), name)
@@ -372,6 +466,7 @@ func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) erro
 		}
 	}
 	l.deleteFiles(p)
+	l.clearPoolCaches(p)
 
 	saved := contract.Placement{Version: p.Version, Models: slices.Clone(p.Models)}
 	l.cfg.State.Placement = &saved
@@ -420,9 +515,53 @@ func same(a, b contract.PlacedModel) bool {
 
 // memNeedMB is the memory a model needs: its MemoryMB, but never less than its
 // weights plus 10%, since a model whose files can't fit in memory can't load
-// whatever memory figure it was given.
+// whatever memory figure it was given. A pool rank holds only its part of the
+// weights, and MemoryMB is its share.
 func memNeedMB(m contract.PlacedModel) int64 {
-	return max(m.MemoryMB, m.SizeMB+m.SizeMB/10)
+	w := m.SizeMB
+	if m.Pool != nil {
+		w = m.Pool.WeightsMB
+	}
+	return max(m.MemoryMB, w+w/10)
+}
+
+// checkPool returns why this node can't run its rank of a pooled model, or
+// "". The address and interface must be on one of the node's RDMA-backed
+// links, so a pool never binds to the LAN.
+func checkPool(m contract.PlacedModel, links []contract.Link) string {
+	p := m.Pool
+	bad := func(why string, args ...any) string {
+		return fmt.Sprintf("model %s: pool %s", m.Model, fmt.Sprintf(why, args...))
+	}
+	switch {
+	case p.Rank < 0 || p.Rank >= p.Ranks:
+		return bad("rank %d is not below ranks %d", p.Rank, p.Ranks)
+	case (p.Rank == 0) != (p.Role == contract.PoolHead) || (p.Role != contract.PoolHead && p.Role != contract.PoolWorker):
+		return bad("role %q doesn't match rank %d; the head is rank 0 and only rank 0", p.Role, p.Rank)
+	case p.TensorSplit != nil && len(p.TensorSplit) != p.Ranks:
+		return bad("tensor_split has %d entries for %d ranks", len(p.TensorSplit), p.Ranks)
+	}
+	seen := map[int]bool{p.Rank: true}
+	for _, peer := range p.Peers {
+		if peer.Rank < 0 || peer.Rank >= p.Ranks || seen[peer.Rank] {
+			return bad("peers must name each other rank once, but name rank %d again or out of range", peer.Rank)
+		}
+		seen[peer.Rank] = true
+	}
+	if len(p.Peers) != p.Ranks-1 {
+		return bad("names %d peers for %d ranks", len(p.Peers), p.Ranks)
+	}
+	addrOK, ifaceOK := false, p.Interface == ""
+	for _, ln := range links {
+		if a, _, ok := strings.Cut(ln.Address, "/"); ok && a == p.Address {
+			addrOK = true
+		}
+		ifaceOK = ifaceOK || ln.Interface == p.Interface
+	}
+	if !addrOK || !ifaceOK {
+		return bad("address %s or interface %q is not on one of this node's RDMA-backed links", p.Address, p.Interface)
+	}
+	return ""
 }
 
 // fit returns why the additions do not fit, and the model it is about when it
@@ -441,9 +580,18 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 	if len(add) == 0 {
 		return "", ""
 	}
+	var links []contract.Link
+	if l.cfg.Links != nil {
+		links = l.cfg.Links()
+	}
 	for _, m := range add {
+		if m.Pool != nil && m.Runtime != contract.LlamaCpp {
+			return fmt.Sprintf("model %s is pooled across nodes on %s, which this Tender can't run yet", m.Model, m.Runtime), m.Model
+		}
 		if m.Pool != nil {
-			return fmt.Sprintf("model %s is pooled across nodes, which this Tender can't run yet", m.Model), m.Model
+			if reason := checkPool(m, links); reason != "" {
+				return reason, m.Model
+			}
 		}
 		if l.adapters[m.Runtime] == nil {
 			return fmt.Sprintf("model %s needs runtime %s, which this node does not support", m.Model, m.Runtime), m.Model
@@ -498,15 +646,18 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 		}
 	}
 	for _, m := range add {
-		if f, ok := files[m.Model]; !ok || !strings.EqualFold(f.SHA256, m.SHA256) {
+		switch f, ok := files[m.Model]; {
+		case noDownload(m):
+			needDisk += m.Pool.WeightsMB // the worker's tensor cache
+		case !ok || !strings.EqualFold(f.SHA256, m.SHA256):
 			needDisk += m.SizeMB
 		}
 	}
 	if needDisk > res.DiskFreeMB {
-		return fmt.Sprintf("needs %d MB of disk for downloads; %d MB is free", needDisk, res.DiskFreeMB), about
+		return fmt.Sprintf("needs %d MB of disk for downloads and pool tensor caches; %d MB is free", needDisk, res.DiskFreeMB), about
 	}
 	if l.cfg.DiskLimitMB > 0 && usedDisk+needDisk > l.cfg.DiskLimitMB {
-		return fmt.Sprintf("needs %d MB of disk for downloads; models already use %d MB of the %d MB limit", needDisk, usedDisk, l.cfg.DiskLimitMB), about
+		return fmt.Sprintf("needs %d MB of disk for downloads and pool tensor caches; models already use %d MB of the %d MB limit", needDisk, usedDisk, l.cfg.DiskLimitMB), about
 	}
 	return "", ""
 }
@@ -603,7 +754,7 @@ func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
 		l.report(contract.Event{Type: contract.EventRuntimeInstalled, Runtime: m.Runtime, Detail: m.RuntimeVersion})
 	}
 
-	if !l.onDisk(ctx, ad, m) {
+	if !noDownload(m) && !l.onDisk(ctx, ad, m) {
 		var gate progressGate
 		err := ad.Download(ctx, m, func(done, total int64) {
 			if gate.pass(done, total, time.Now()) {
@@ -616,12 +767,28 @@ func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
 	}
 
 	logPath, logStart := runtimeLog(ad, m.Model)
-	if err := ad.Load(ctx, m); err != nil {
+	lctx, cancel := ctx, context.CancelFunc(func() {})
+	if m.Pool != nil {
+		// A pool head waits for the other ranks first, up to the health timeout.
+		lctx, cancel = context.WithTimeout(ctx, l.cfg.HealthTimeout)
+	}
+	err = ad.Load(lctx, m)
+	cancel()
+	if err != nil {
 		return fmt.Errorf("loading: %w", err)
 	}
 	l.report(contract.Event{Type: contract.EventLoaded, Model: m.Model, Runtime: m.Runtime})
 	if err := l.waitHealthy(ctx, ad, m.Model); err != nil {
 		return withLogTail(err, logPath, logStart)
+	}
+	if isWorker(m) {
+		// A worker serves the head, not requests: it never runs the test
+		// prompt or reports ready.
+		l.mu.Lock()
+		l.models[m.Model].state = contract.StateReady
+		l.mu.Unlock()
+		l.cfg.Logger.Info("placement: pool worker running", "model", m.Model, "rank", m.Pool.Rank)
+		return nil
 	}
 	tps, err := l.testPrompt(ctx, ad, m.Model)
 	if err != nil {
@@ -836,6 +1003,20 @@ func withLogTail(err error, path string, start int64) error {
 		}
 	}
 	return fmt.Errorf("%w; runtime log: %s", err, strings.Join(lines, " | "))
+}
+
+// clearPoolCaches deletes each runtime's pool tensor cache when p places no
+// worker rank on that runtime, so the cache never outlives the pool.
+func (l *Loop) clearPoolCaches(p contract.Placement) {
+	for _, ad := range l.cfg.Adapters {
+		c, ok := ad.(interface{ ClearPoolCache() error })
+		if !ok || slices.ContainsFunc(p.Models, func(m contract.PlacedModel) bool { return m.Runtime == ad.Name() && isWorker(m) }) {
+			continue
+		}
+		if err := c.ClearPoolCache(); err != nil {
+			l.cfg.Logger.Warn("placement: clearing the pool tensor cache", "runtime", ad.Name(), "error", err)
+		}
+	}
 }
 
 // deleteFiles deletes the files of each model p.DeleteFiles names, after the

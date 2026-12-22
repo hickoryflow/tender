@@ -1,7 +1,9 @@
 // Package runtime defines the adapter every model runtime sits behind, so the
 // placement loop never knows which runtime it drives. Each runtime lives in its
 // own subpackage (llamacpp, vllm, mlx) and runs one server process per placed
-// model, bound to localhost on a port the adapter chooses.
+// model, bound to localhost on a port the adapter chooses. The one exception
+// is a pooled model's traffic between nodes, which binds only to the
+// placement's address on the direct link.
 package runtime
 
 import (

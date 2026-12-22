@@ -29,7 +29,7 @@ Tender is the Go node client for Roundhouse. Start at `docs/README.md`; `docs/pl
 - `api/openapi.yaml` is the source of truth for the Roundhouse contract, and Roundhouse keeps a copy. Don't change it without agreement from the Tender coordinator, who takes it to the cross-project Space first.
 - Standard library first. Add a dependency only when it removes real work, such as YAML parsing or OpenAPI validation.
 - Never log prompt or response content. Log lifecycle events only.
-- Runtimes listen on 127.0.0.1 only; the proxy is the one network port.
+- Runtimes listen on 127.0.0.1 only; the proxy is the one network port. The one exception is traffic between the ranks of a pooled model (contract 1.12.0), which binds only to the placement's `pool.address` on an RDMA-backed direct link, never to 0.0.0.0 or the LAN. A pooled model's API still listens on 127.0.0.1 behind the proxy, on the head only.
 - Keep tests to a minimum: only critical code paths and critical math, such as auth, signing, no-store, downloads, supervision and the placement loop. No tests for wiring, parsing or plumbing. Tests that need the network or root go behind `-short` or an env var.
 - Run `sh ci.sh main` in your orb before you push. CI runs the same script and must stay portable to Forgejo: plain shell, no GitHub-only actions or features. If CI fails after you push, fix your own code.
 - Work autonomously. Bring only real, big decisions to the Tender coordinator.

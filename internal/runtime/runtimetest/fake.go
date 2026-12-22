@@ -161,7 +161,8 @@ func (f *Fake) Load(ctx context.Context, m contract.PlacedModel) error {
 	if f.servers[m.Model] != nil {
 		return nil
 	}
-	if _, ok := f.disk[m.Model]; !ok {
+	// A llama.cpp pool worker gets its tensors from the head, not the disk.
+	if _, ok := f.disk[m.Model]; !ok && (m.Pool == nil || m.Pool.Role != contract.PoolWorker) {
 		return fmt.Errorf("fake: %s is not on disk", m.Model)
 	}
 	f.servers[m.Model] = httptest.NewServer(f.handler(m.Model))
@@ -197,6 +198,14 @@ func (f *Fake) Endpoint(model string) (string, bool) {
 		return s.URL, true
 	}
 	return "", false
+}
+
+// ClearPoolCache records that the loop cleared the pool tensor cache.
+func (f *Fake) ClearPoolCache() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "clear-pool-cache")
+	return nil
 }
 
 // Embedding reports models named embed* as embedding models.

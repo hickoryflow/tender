@@ -484,11 +484,18 @@ func status(args []string) error {
 	if s.Draining {
 		fmt.Println("Paused:     yes, no models loaded and no new work (sudo tender resume to take work again)")
 	}
-	if len(s.Models) == 0 {
+	if len(s.Models) == 0 && len(s.PoolRanks) == 0 {
 		fmt.Println("Models:     none")
 	}
 	for _, m := range s.Models {
 		fmt.Printf("Model:      %s (%s, %s, %.1f tokens/s)\n", m.Model, m.Runtime, m.State, m.TokensPerSecond)
+	}
+	for _, r := range s.PoolRanks {
+		link := "peer not reachable over the direct link"
+		if r.PeerReachable != nil && *r.PeerReachable {
+			link = "peer reachable"
+		}
+		fmt.Printf("Pool:       %s (%s rank %d, %s, %s)\n", r.Model, r.Role, r.Rank, r.State, link)
 	}
 	return nil
 }
@@ -645,7 +652,10 @@ func run(args []string) error {
 	ads := newAdapters(cfg, func(model string, e supervise.Event) {
 		switch e.Kind {
 		case supervise.EventCrashed:
-			if e.Crashes < maxCrashes {
+			switch {
+			case e.Crashes == 0: // a pool head whose workers went away
+				n.ModelCrashed(model, fmt.Sprintf("runtime stopped because the pool's other ranks went away; restarting once they answer: %v", e.Err))
+			case e.Crashes < maxCrashes:
 				n.ModelCrashed(model, fmt.Sprintf("runtime crashed (%d of %d allowed); restarting: %v", e.Crashes, maxCrashes, e.Err))
 			}
 		case supervise.EventStarted:

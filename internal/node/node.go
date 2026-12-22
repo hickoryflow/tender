@@ -113,6 +113,7 @@ type Status struct {
 	LastError        string                 `json:"last_error,omitempty"`
 	PlacementVersion int64                  `json:"placement_version"`
 	Models           []contract.LoadedModel `json:"models"`
+	PoolRanks        []contract.PoolRank    `json:"pool_ranks,omitempty"`
 	QueueDepth       int                    `json:"queue_depth"`
 	Draining         bool                   `json:"draining"`
 }
@@ -152,6 +153,7 @@ func New(cfg Config) *Node {
 			return r
 		},
 		DiskLimitMB:   cfg.DiskLimitMB,
+		Links:         func() []contract.Link { return ReadLinks("/sys") },
 		State:         cfg.State,
 		StateFile:     cfg.StateFile,
 		DrainTimeout:  cfg.DrainTimeout,
@@ -304,6 +306,7 @@ func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 		PlacementVersion: n.loop.Applied(),
 		Draining:         n.proxy.Draining(),
 		Links:            ReadLinks("/sys"),
+		PoolRanks:        n.loop.PoolRanks(ctx),
 	}
 	failed := map[contract.RuntimeName]bool{}
 	for _, m := range hb.ModelsLoaded {
@@ -546,6 +549,7 @@ func (n *Node) Status() Status {
 	s.NodeID = n.cfg.Client.NodeID
 	s.PlacementVersion = n.loop.Applied()
 	s.Models = n.loop.Loaded()
+	s.PoolRanks = n.loop.PoolRanks(context.Background())
 	s.QueueDepth = n.proxy.QueueDepth()
 	s.Draining = n.proxy.Draining()
 	return s

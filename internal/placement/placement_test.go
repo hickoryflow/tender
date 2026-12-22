@@ -4,12 +4,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/runtime"
+	"github.com/hickoryflow/tender/internal/runtime/llamacpp"
 	"github.com/hickoryflow/tender/internal/runtime/runtimetest"
 	"github.com/hickoryflow/tender/internal/runtime/vllm"
 	"github.com/hickoryflow/tender/internal/state"
@@ -80,18 +82,135 @@ func TestFitMemory(t *testing.T) {
 		}
 	}
 
-	// Until pool modes ship, a pooled model is refused however much memory is free.
-	res = Resources{MemTotalMB: 1 << 20, MemFreeMB: 1 << 20}
-	pooled := pm("p", 10, 0)
-	pooled.Pool = &contract.Pool{Role: contract.PoolHead, Ranks: 2, Split: "layer"}
-	if reason, about := l.fit(context.Background(), add(pooled), nil, nil, 0); !strings.Contains(reason, "pooled") || about != "p" {
-		t.Errorf("pooled model: reason %q about %q, want a refusal about p", reason, about)
-	}
-
 	// A refusal of two additions together is about neither.
 	res = Resources{MemTotalMB: 16384, MemFreeMB: 14000}
 	if reason, about := l.fit(context.Background(), add(pm("a", 8000, 0), pm("b", 8000, 0)), nil, nil, 0); reason == "" || about != "" {
 		t.Errorf("two models: reason %q, about %q; want a refusal about no one model", reason, about)
+	}
+}
+
+// A pooled rank is refused when the pool is inconsistent or would bind
+// outside the node's RDMA-backed links; its memory floor and disk count only
+// its own part of the weights.
+func TestFitPool(t *testing.T) {
+	links := []contract.Link{{Interface: "enp1s0f0np0", Address: "192.0.2.1/30", RDMADevices: []string{"rocep1s0f0"}, Up: true}}
+	var res Resources
+	l := New(Config{
+		Adapters:  []runtime.Adapter{llamacpp.New(llamacpp.Config{}), vllm.New(vllm.Config{})},
+		Resources: func() Resources { return res },
+		Links:     func() []contract.Link { return links },
+		State:     &state.State{},
+	})
+	worker := func(edit func(p *contract.Pool)) contract.PlacedModel {
+		m := contract.PlacedModel{Model: "big", Runtime: contract.LlamaCpp, SizeMB: 140000, MemoryMB: 1000, Pool: &contract.Pool{
+			Role: contract.PoolWorker, Rank: 1, Ranks: 2, Port: 50052, Interface: "enp1s0f0np0", Address: "192.0.2.1",
+			Peers: []contract.PoolPeer{{Rank: 0, Address: "192.0.2.2"}}, Split: "layer", TensorSplit: []float64{1, 1}, WeightsMB: 70000,
+		}}
+		if edit != nil {
+			edit(m.Pool)
+		}
+		return m
+	}
+	res = Resources{MemTotalMB: 1 << 20, MemFreeMB: 1 << 20, DiskFreeMB: 1 << 20}
+	for _, c := range []struct {
+		name string
+		m    contract.PlacedModel
+		want string // part of the refusal; "" when it fits
+	}{
+		{"valid worker", worker(nil), ""},
+		{"rank not below ranks", worker(func(p *contract.Pool) { p.Rank = 2 }), "not below ranks"},
+		{"worker at rank 0", worker(func(p *contract.Pool) { p.Rank, p.Peers[0].Rank = 0, 1 }), "doesn't match rank"},
+		{"head at rank 1", worker(func(p *contract.Pool) { p.Role = contract.PoolHead }), "doesn't match rank"},
+		{"peer is itself", worker(func(p *contract.Pool) { p.Peers[0].Rank = 1 }), "each other rank once"},
+		{"peer named twice", worker(func(p *contract.Pool) {
+			p.Ranks, p.TensorSplit, p.Peers = 3, []float64{1, 1, 1}, append(p.Peers, p.Peers[0])
+		}), "each other rank once"},
+		{"peer missing", worker(func(p *contract.Pool) { p.Ranks, p.TensorSplit = 3, []float64{1, 1, 1} }), "names 1 peers for 3 ranks"},
+		{"tensor split", worker(func(p *contract.Pool) { p.Split = "tensor" }), "split by layer"},
+		{"tensor_split length", worker(func(p *contract.Pool) { p.TensorSplit = []float64{1} }), "tensor_split has 1"},
+		{"address on the LAN", worker(func(p *contract.Pool) { p.Address = "10.0.0.5" }), "RDMA-backed links"},
+		{"interface not a link", worker(func(p *contract.Pool) { p.Interface = "eth0" }), "RDMA-backed links"},
+	} {
+		reason, about := l.fit(context.Background(), []contract.PlacedModel{c.m}, nil, nil, 0)
+		if c.want == "" && reason != "" || c.want != "" && (!strings.Contains(reason, c.want) || about != "big") {
+			t.Errorf("%s: reason %q about %q, want %q", c.name, reason, about, c.want)
+		}
+	}
+
+	// vLLM pools come later.
+	v := worker(nil)
+	v.Runtime = contract.VLLM
+	if reason, _ := l.fit(context.Background(), []contract.PlacedModel{v}, nil, nil, 0); !strings.Contains(reason, "can't run yet") {
+		t.Errorf("pooled vllm: reason %q, want a refusal", reason)
+	}
+
+	// The floor is the rank's 70000 MB of weights plus 10%, not the whole
+	// 140000 MB model: 77000 MB fits, 76999 doesn't.
+	for free, fits := range map[int64]bool{77000: true, 76999: false} {
+		res = Resources{MemTotalMB: 1 << 20, MemFreeMB: free, DiskFreeMB: 1 << 20}
+		if reason, _ := l.fit(context.Background(), []contract.PlacedModel{worker(nil)}, nil, nil, 0); (reason == "") != fits {
+			t.Errorf("%d MB free: reason %q, want fits = %v", free, reason, fits)
+		}
+	}
+	// A llama.cpp worker downloads nothing but caches its 70000 MB of tensors.
+	for disk, fits := range map[int64]bool{70000: true, 69999: false} {
+		res = Resources{MemTotalMB: 1 << 20, MemFreeMB: 1 << 20, DiskFreeMB: disk}
+		if reason, _ := l.fit(context.Background(), []contract.PlacedModel{worker(nil)}, nil, nil, 0); (reason == "") != fits {
+			t.Errorf("%d MB disk: reason %q, want fits = %v", disk, reason, fits)
+		}
+	}
+}
+
+// A llama.cpp worker rank runs without downloading, is never offered to the
+// proxy or reported ready, shows in pool_ranks, and its tensor cache is
+// cleared once the node runs no worker rank.
+func TestPoolWorkerLifecycle(t *testing.T) {
+	ctx := context.Background()
+	fake := runtimetest.New(contract.LlamaCpp)
+	defer fake.Close()
+	var events []contract.Event
+	l := New(Config{
+		Adapters:  []runtime.Adapter{fake},
+		Resources: func() Resources { return Resources{MemTotalMB: 1 << 20, MemFreeMB: 1 << 20, DiskFreeMB: 1 << 20} },
+		Links:     func() []contract.Link { return []contract.Link{{Interface: "lo", Address: "127.0.0.1/8", Up: true}} },
+		State:     &state.State{}, StateFile: filepath.Join(t.TempDir(), "state.json"),
+		Report: func(e contract.Event) { events = append(events, e) }, Drainer: noDrain{},
+	})
+	m := contract.PlacedModel{Model: "big", Runtime: contract.LlamaCpp, RuntimeVersion: "b1", SHA256: "ab", SizeMB: 100, MemoryMB: 60, Pool: &contract.Pool{
+		Role: contract.PoolWorker, Rank: 1, Ranks: 2, Port: 50052, Address: "127.0.0.1",
+		Peers: []contract.PoolPeer{{Rank: 0, Address: "127.0.0.1"}}, Split: "layer", WeightsMB: 50,
+	}}
+	if err := l.Apply(ctx, contract.Placement{Version: 1, Models: []contract.PlacedModel{m}}); err != nil {
+		t.Fatal(err)
+	}
+	if !fake.Loaded("big") || slices.Contains(fake.Calls(), "download big") {
+		t.Fatalf("worker not loaded, or downloaded: %v", fake.Calls())
+	}
+	for _, e := range events {
+		if e.Type == contract.EventReady || e.Type == contract.EventFailed {
+			t.Errorf("worker reported %s: %+v", e.Type, e)
+		}
+	}
+	if got := l.Loaded(); len(got) != 0 {
+		t.Errorf("models_loaded lists the worker: %+v", got)
+	}
+	if _, ok := l.Endpoint("big"); ok {
+		t.Error("the proxy can reach the worker")
+	}
+	ranks := l.PoolRanks(ctx)
+	if len(ranks) != 1 || ranks[0].Role != contract.PoolWorker || ranks[0].Rank != 1 || ranks[0].State != "ready" || ranks[0].PeerReachable == nil {
+		t.Errorf("pool_ranks = %+v", ranks)
+	}
+
+	// While the worker rank stays the cache stays; without it, it goes.
+	if slices.Contains(fake.Calls(), "clear-pool-cache") {
+		t.Error("cleared the cache while running a worker rank")
+	}
+	if err := l.Apply(ctx, contract.Placement{Version: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(fake.Calls(), "clear-pool-cache") {
+		t.Errorf("cache not cleared once no worker rank runs: %v", fake.Calls())
 	}
 }
 

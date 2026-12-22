@@ -339,3 +339,47 @@ func equalKinds(a, b []EventKind) bool {
 	}
 	return true
 }
+
+// A process that needs a peer crashes when the peer goes away. While Ready
+// says no, it isn't restarted and the crash doesn't count; once Ready says
+// yes it restarts, and crashes count again.
+func TestRestartWaitsForReady(t *testing.T) {
+	dir := t.TempDir()
+	var rec recorder
+	var mu sync.Mutex
+	ready := false
+	setReady := func(v bool) { mu.Lock(); ready = v; mu.Unlock() }
+	opts := Options{
+		MaxCrashes: 2, BaseBackoff: 10 * time.Millisecond, ReadyEvery: 10 * time.Millisecond,
+		Ready:   func() bool { mu.Lock(); defer mu.Unlock(); return ready },
+		OnEvent: rec.add,
+	}
+	p, err := Start(spec(t, dir, "exit 3"), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	waitFor(t, "the first crash", func() bool { return len(rec.kinds()) >= 2 })
+	time.Sleep(300 * time.Millisecond) // 30 Ready checks
+	if got := rec.kinds(); !equalKinds(got, []EventKind{EventStarted, EventCrashed}) || p.State() != Restarting {
+		t.Fatalf("while not ready: events %v, state %s; want one start and one crash, restarting", got, p.State())
+	}
+	rec.mu.Lock()
+	uncounted := rec.events[1].Crashes
+	rec.mu.Unlock()
+	if uncounted != 0 {
+		t.Fatalf("a crash while not ready counted: %d", uncounted)
+	}
+
+	setReady(true)
+	select {
+	case <-p.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("never marked failed")
+	}
+	// Two counted crashes after the uncounted one reach MaxCrashes 2.
+	want := []EventKind{EventStarted, EventCrashed, EventStarted, EventCrashed, EventStarted, EventCrashed, EventFailed}
+	if got := rec.kinds(); !equalKinds(got, want) {
+		t.Fatalf("events %v, want %v", got, want)
+	}
+}

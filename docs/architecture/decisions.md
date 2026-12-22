@@ -21,6 +21,6 @@ Fifteen choices are settled. Some were carried over from the Roundhouse plan, an
 ## Confirmed during Tender planning
 
 - **Plain Go, not Laravel Go.** Tender is a background service with no web pages, so it uses the Go standard library and needs no web framework.
-- **A proxy in front of the runtime.** The runtime listens only on localhost. Tender exposes the one network port and checks a Roundhouse-signed token on every request, because most local runtimes have no real authentication of their own.
+- **A proxy in front of the runtime.** The runtime listens only on localhost. Tender exposes the one network port and checks a Roundhouse-signed token on every request, because most local runtimes have no real authentication of their own. The one exception is a pooled model's traffic between nodes, which binds only to the direct link's address (see Pools in [overview.md](overview.md)).
 - **Tender dials out for control.** Enrollment, reports and placement are all calls from Tender to Roundhouse. The proxy port is the only thing Roundhouse calls inward.
 - **Tender sets up the runtime.** It installs a pinned version of each runtime that a placement calls for, keeps each one in its own directory and updates it when instructed. GPU drivers and the operating system remain the machine owner's job.
