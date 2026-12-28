@@ -18,11 +18,12 @@ import (
 )
 
 func TestFitMemory(t *testing.T) {
-	fake := runtimetest.New(contract.MLX)
+	fake, flare := runtimetest.New(contract.MLX), runtimetest.New(contract.Flare)
 	defer fake.Close()
+	defer flare.Close()
 	var res Resources
 	l := New(Config{
-		Adapters:  []runtime.Adapter{fake},
+		Adapters:  []runtime.Adapter{fake, flare},
 		Resources: func() Resources { r := res; r.DiskFreeMB = 1 << 20; return r },
 		State:     &state.State{},
 	})
@@ -43,6 +44,9 @@ func TestFitMemory(t *testing.T) {
 		// The incident: a typed 8000 MB for 18434 MB of weights needs 20277 MB.
 		{"weights over free", Resources{MemTotalMB: 16384, MemFreeMB: 14000}, 0, add(pm("qwen", 8000, 18434)), nil, nil, false},
 		{"weights fit", Resources{MemTotalMB: 16384, MemFreeMB: 14000}, 0, add(pm("qwen", 8000, 12000)), nil, nil, true},
+		// A flare core's 40000 MB of files are mostly tables left on disk, so
+		// alone on a node only its 8000 MB of memory counts.
+		{"flare tables on disk", Resources{MemTotalMB: 16384, MemFreeMB: 14000}, 0, add(contract.PlacedModel{Model: "core", Runtime: contract.Flare, MemoryMB: 8000, SizeMB: 40000}), nil, nil, true},
 
 		// 32 GB with an 8 GB reserve: models may use 24000 MB in all. A game
 		// already holds 10000 MB, so 22000 MB is free: 22000 fits (taking the

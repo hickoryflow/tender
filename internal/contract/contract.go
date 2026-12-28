@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.13.0"
+const ContractVersion = "1.14.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -20,6 +20,7 @@ const (
 	LlamaCpp RuntimeName = "llamacpp"
 	VLLM     RuntimeName = "vllm"
 	MLX      RuntimeName = "mlx"
+	Flare    RuntimeName = "flare"
 )
 
 type EnrollRequest struct {
@@ -94,6 +95,7 @@ type Hardware struct {
 	// Memory bandwidth in GB/s, from Tender's spec table, when it knows the chip.
 	MemoryBandwidthGBPerS float64 `json:"memory_bandwidth_gb_per_s,omitempty"`
 	MemoryBandwidthSource string  `json:"memory_bandwidth_source,omitempty"`
+	GPUComputeCapability  string  `json:"gpu_compute_capability,omitempty"`
 }
 
 type RuntimeStatus struct {
@@ -165,6 +167,16 @@ type PlacedModel struct {
 	ReasoningParser string `json:"reasoning_parser,omitempty"`
 	// Pool is set when this node runs one rank of a model pooled across nodes.
 	Pool *Pool `json:"pool,omitempty"`
+	// Flare is set on flare models only.
+	Flare *FlareCore `json:"flare,omitempty"`
+}
+
+// FlareCore says how to run a prepared Hyperflare core.
+type FlareCore struct {
+	Publisher      string `json:"publisher"`
+	KeyFingerprint string `json:"key_fingerprint"`
+	CoreFile       string `json:"core_file"`
+	Deployment     string `json:"deployment"`
 }
 
 // Pool is this node's part of a pooled model: its rank and how to reach the

@@ -1,6 +1,6 @@
 # Tender docs
 
-Tender is the node client for Roundhouse. It installs and supervises local model runtimes (llama.cpp, vLLM, MLX) on a machine and puts an authenticating proxy in front of them, so Roundhouse can place models on the machine and send it inference requests.
+Tender is the node client for Roundhouse. It installs and supervises local model runtimes (llama.cpp, vLLM, MLX, NVIDIA Hyperflare) on a machine and puts an authenticating proxy in front of them, so Roundhouse can place models on the machine and send it inference requests.
 
 The docs are plain Markdown in three groups.
 

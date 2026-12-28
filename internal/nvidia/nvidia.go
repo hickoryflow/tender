@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -49,6 +50,29 @@ func Present() bool {
 	out, err := exec.CommandContext(ctx, smi, "--query-gpu=name", "--format=csv,noheader").Output()
 	return err == nil && strings.TrimSpace(string(out)) != ""
 }
+
+// ComputeCapability is the first GPU's compute capability, such as "12.1" on
+// GB10, or "" when nvidia-smi is missing or reports none.
+func ComputeCapability() string {
+	smi := SMI()
+	if smi == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, smi, "--query-gpu=compute_cap", "--format=csv,noheader").Output()
+	if err != nil {
+		return ""
+	}
+	first, _, _ := strings.Cut(string(out), "\n")
+	first = strings.TrimSpace(first)
+	if !computeCap.MatchString(first) {
+		return ""
+	}
+	return first
+}
+
+var computeCap = regexp.MustCompile(`^[0-9]{1,2}\.[0-9]{1,2}$`)
 
 // Env adds WSL's driver directory to PATH and LD_LIBRARY_PATH in env when the
 // directory exists, so runtimes started by the service find nvidia-smi and

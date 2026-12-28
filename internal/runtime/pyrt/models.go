@@ -23,6 +23,16 @@ import (
 type Models struct {
 	Dir    string
 	Client *http.Client
+	// Check checks that a model directory holds what the runtime loads.
+	// Default: the Hugging Face files above.
+	Check func(dir string) error
+}
+
+func (s Models) check(dir string) error {
+	if s.Check != nil {
+		return s.Check(dir)
+	}
+	return checkModelDir(dir)
 }
 
 // Path maps a model name, which may contain slashes, to its directory.
@@ -45,7 +55,7 @@ func (s Models) Ready(model string) (string, error) {
 	if _, err := os.Stat(dir + ".sha256"); err != nil {
 		return "", fmt.Errorf("model %s is not downloaded", model)
 	}
-	return dir, checkModelDir(dir)
+	return dir, s.check(dir)
 }
 
 // checkModelDir checks for the files every runtime needs to load a model.
@@ -90,7 +100,7 @@ func (s Models) Download(ctx context.Context, m contract.PlacedModel, progress r
 	if entries, _ := os.ReadDir(tmp); len(entries) == 1 && entries[0].IsDir() {
 		root = filepath.Join(tmp, entries[0].Name())
 	}
-	if err := checkModelDir(root); err != nil {
+	if err := s.check(root); err != nil {
 		return fmt.Errorf("archive for %s: %w", m.Model, err)
 	}
 	os.Remove(dir + ".sha256")
@@ -117,7 +127,7 @@ func (s Models) List() ([]rt.ModelFile, error) {
 	var out []rt.ModelFile
 	for _, p := range sums {
 		dir := strings.TrimSuffix(p, ".sha256")
-		if checkModelDir(dir) != nil {
+		if s.check(dir) != nil {
 			continue
 		}
 		sum, _ := os.ReadFile(p)

@@ -33,6 +33,7 @@ import (
 	"github.com/hickoryflow/tender/internal/node"
 	"github.com/hickoryflow/tender/internal/nvidia"
 	"github.com/hickoryflow/tender/internal/runtime"
+	"github.com/hickoryflow/tender/internal/runtime/flare"
 	"github.com/hickoryflow/tender/internal/runtime/llamacpp"
 	"github.com/hickoryflow/tender/internal/runtime/mlx"
 	"github.com/hickoryflow/tender/internal/runtime/supervise"
@@ -156,7 +157,9 @@ func newAdapters(cfg config.Config, onEvent func(string, supervise.Event)) adapt
 		ads.list = append(ads.list, m)
 		ads.rewrite = m.RewriteRequest
 	case goruntime.GOOS == "linux" && nvidia.Present():
-		ads.list = append(ads.list, vllm.New(vllm.Config{RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent}))
+		ads.list = append(ads.list,
+			vllm.New(vllm.Config{RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent}),
+			flare.New(flare.Config{RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent}))
 	}
 	return ads
 }

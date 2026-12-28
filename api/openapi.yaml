@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.13.0
+  version: 1.14.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -225,6 +225,7 @@ components:
             gpu_name: {type: string, maxLength: 200, description: "Contract 1.12.0 and later: the first NVIDIA GPU's name as nvidia-smi reports it, such as NVIDIA GB10. Only on NVIDIA nodes. Roundhouse uses it to tell which GPUs load NVFP4"}
             memory_bandwidth_gb_per_s: {type: number, exclusiveMinimum: 0, description: "Contract 1.13.0 and later: the memory bandwidth models are read from, in gigabytes per second: the first NVIDIA GPU's, or unified memory's on Apple silicon and the DGX Spark. Absent when Tender doesn't know the chip"}
             memory_bandwidth_source: {type: string, enum: [spec_table, measured], description: "Contract 1.13.0 and later, with memory_bandwidth_gb_per_s: spec_table is the published figure for the chip's name; measured is Tender's own measurement"}
+            gpu_compute_capability: {type: string, pattern: '^[0-9]{1,2}\.[0-9]{1,2}$', description: "Contract 1.14.0 and later: the first NVIDIA GPU's compute capability as nvidia-smi reports it, such as 12.1 on GB10. Only on NVIDIA nodes. Flare runs only on 10.3, 12.0 and 12.1"}
         links:
           type: array
           description: "Contract 1.12.0 and later: the node's direct-link ports, one entry per network interface backed by an RDMA device (RoCE or InfiniBand), such as a DGX Spark's ConnectX-7 port, which shows as two interfaces. Empty or absent when the node has none. Roundhouse pairs two nodes into a pool only when they share a link subnet"
@@ -353,6 +354,16 @@ components:
         size_mb: {type: integer, minimum: 0}
         context: {type: integer, minimum: 0}
         memory_mb: {type: integer, minimum: 0}
+        flare:
+          type: object
+          description: "Contract 1.14.0 and later, required on flare models and refused on others. The source is an uncompressed tar of one deployment's closure of a prepared core (model.safetensors, publisher.json, config.json when present, weights/** and deployments/<deployment>/**), which Tender unpacks into one directory. Tender runs flare run on core_file with --deployment, --dangerously-accept-publisher publisher and --dangerously-approve-key key_fingerprint, which an admin accepted in Roundhouse; --memory-limit memory_mb; and --embedding-table-storage disk --embedding-table-cache-size 1G, so Engram and PLE tables stay on disk. memory_mb is the whole need: flare skips the size_mb floor, since the tar holds tables that stay on disk, and a pooled rank's floor is weights_mb plus 10%. A node accepts flare only when its gpu_compute_capability is 10.3, 12.0 or 12.1, and a flare pool only on arm64 with split tensor and no tensor_split; every rank downloads the source and starts prestaged, the head binding its rendezvous to pool.address:pool.port. A change reloads the model"
+          required: [publisher, key_fingerprint, core_file, deployment]
+          additionalProperties: false
+          properties:
+            publisher: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$', description: The core's Hugging Face publisher namespace}
+            key_fingerprint: {type: string, pattern: '^[0-9a-f]{64}$', description: "SHA-256 of the 32-byte public_key in the core's publisher.json"}
+            core_file: {type: string, pattern: '^[A-Za-z0-9._-]+\.safetensors$', description: "The core's primary file, such as model.safetensors"}
+            deployment: {type: string, pattern: '^[A-Za-z0-9._-]{1,128}$', description: "The signed deployment ID, such as gb10-tp2-cluster"}
         reasoning_parser: {type: string, pattern: '^[a-z0-9_]+$', description: "Contract 1.11.0 and later, vllm models only: the vLLM reasoning parser for this model, passed as --reasoning-parser so thinking arrives in delta.reasoning instead of inline in content, such as qwen3 for Qwen3. It must be a name the placed runtime_version of vLLM registers; any other name rejects the placement with placement_rejected, so vLLM never fails to start on it. A change reloads the model. Absent means no parser. Other runtimes ignore it"}
         pool:
           type: object
@@ -417,4 +428,5 @@ components:
             On a failed Tender update. rolled_back: the new binary was installed and rolled back; final, and the node refuses that version. rejected: its release signature did not match, or this build has no release key; final, and the node refuses that version. retrying: a transient failure, such as a failed download or a checksum mismatch; the node tries again in 10 minutes while the update is still wanted. While the heartbeat reply still offers a version that ended in a final result, the node sends that final result again, at most every 10 minutes; Roundhouse applies it to the pending request for that version once and ignores repeats.
     RuntimeName:
       type: string
-      enum: [llamacpp, vllm, mlx]
+      enum: [llamacpp, vllm, mlx, flare]
+      description: "flare (contract 1.14.0 and later) is NVIDIA Hyperflare, which serves prepared cores on Blackwell GPUs. Its runtime_version is 0.8.0, and runtime_sources is the one release archive for the node's architecture: flare-linux-arm64.tgz (sha256 9d862689009e7e6e60942f734ea4f3d4123cadeedc5d33c2795777a3c617d50e) or flare-linux-amd64.tgz (sha256 58faeb0de9ca79742f5b4bddaa3dbe79d0823846c19bebf9bda9de080a8c573f). Tender unpacks it itself, so it never updates itself"

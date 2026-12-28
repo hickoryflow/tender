@@ -36,6 +36,7 @@ func ReadHardware(modelDir string) contract.Hardware {
 		hw.GPUMemoryTotalMB, hw.GPUMemoryFreeMB = NvidiaMemory()
 		hw.GPUUtilizationPercent = nvidiaUtilization()
 		hw.GPUName = nvidiaName()
+		hw.GPUComputeCapability = nvidia.ComputeCapability()
 	}
 	chip := hw.GPUName
 	if hw.Accelerator == "apple" {

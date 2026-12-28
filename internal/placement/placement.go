@@ -489,17 +489,25 @@ func (g *progressGate) pass(done, total int64, now time.Time) bool {
 func same(a, b contract.PlacedModel) bool {
 	return a.Runtime == b.Runtime && a.RuntimeVersion == b.RuntimeVersion &&
 		strings.EqualFold(a.SHA256, b.SHA256) && a.Context == b.Context &&
-		a.ReasoningParser == b.ReasoningParser && reflect.DeepEqual(a.Pool, b.Pool)
+		a.ReasoningParser == b.ReasoningParser && reflect.DeepEqual(a.Pool, b.Pool) &&
+		reflect.DeepEqual(a.Flare, b.Flare)
 }
 
 // memNeedMB is the memory a model needs: its MemoryMB, but never less than its
 // weights plus 10%, since a model whose files can't fit in memory can't load
 // whatever memory figure it was given. A pool rank holds only its part of the
 // weights, and MemoryMB is its share.
+//
+// A flare core's files include Engram and PLE tables that stay on disk, so
+// alone on a node it needs just its MemoryMB; a pooled rank's WeightsMB are
+// its resident weights either way.
 func memNeedMB(m contract.PlacedModel) int64 {
 	w := m.SizeMB
-	if m.Pool != nil {
+	switch {
+	case m.Pool != nil:
 		w = m.Pool.WeightsMB
+	case m.Runtime == contract.Flare:
+		w = 0
 	}
 	return max(m.MemoryMB, w+w/10)
 }
@@ -564,8 +572,11 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 		links = l.cfg.Links()
 	}
 	for _, m := range add {
+		if m.Flare != nil && m.Runtime != contract.Flare {
+			return fmt.Sprintf("model %s has flare settings but runs on %s", m.Model, m.Runtime), m.Model
+		}
 		if m.Pool != nil && m.Runtime == contract.MLX {
-			return fmt.Sprintf("model %s is pooled across nodes on %s, which pools only llamacpp and vllm", m.Model, m.Runtime), m.Model
+			return fmt.Sprintf("model %s is pooled across nodes on %s, which pools only llamacpp, vllm and flare", m.Model, m.Runtime), m.Model
 		}
 		if m.Pool != nil {
 			if reason := checkPool(m, links); reason != "" {
