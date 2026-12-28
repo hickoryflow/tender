@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.12.0
+  version: 1.13.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -132,7 +132,7 @@ paths:
           application/json:
             schema: {type: object, required: [model], properties: {model: {type: string}, stream: {type: boolean}}}
       responses:
-        '200': {description: "The runtime's reply, streamed as text/event-stream when stream is true"}
+        '200': {description: "The runtime's reply, streamed as text/event-stream when stream is true. Contract 1.13.0 and later: a streamed reply gains one SSE comment event just before data: [DONE], or at the end when the runtime sends no [DONE]: ': tender-timings ' and a JSON object {ttft_ms, prompt_ms, completion_ms, prompt_tokens, completion_tokens, source}. ttft_ms runs from the proxy forwarding the request to the first content, reasoning or tool-call delta. source runtime: the other figures are llama-server's own timings. source proxy (vLLM, mlx_lm): prompt_ms equals ttft_ms, completion_ms runs from the first delta to the last, and the token counts come from the runtime's usage chunk and are absent when it sent none. For vLLM and mlx_lm the proxy sets stream_options.include_usage when the caller didn't, and then drops the usage-only chunk, so the caller sees the stream it asked for plus the comment. Times are milliseconds with one decimal"}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
@@ -147,7 +147,10 @@ paths:
           application/json:
             schema: {type: object, required: [model], properties: {model: {type: string}}}
       responses:
-        '200': {description: The runtime's reply}
+        '200':
+          description: The runtime's reply
+          headers:
+            X-Tender-Duration-Ms: {description: "Contract 1.13.0 and later: milliseconds, with one decimal, from the proxy forwarding the request to the runtime's response headers", schema: {type: string}}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
@@ -220,6 +223,8 @@ components:
             gpu_memory_total_mb: {type: integer, minimum: 0, description: "NVIDIA GPU memory summed over all GPUs. Only on nodes with dedicated NVIDIA GPU memory; unified-memory nodes (Apple silicon, DGX Spark) leave it out and memory_total_mb applies. A model that fits the sum may still not fit one GPU, so the node's own fit check can reject it"}
             gpu_memory_free_mb: {type: integer, minimum: 0, description: "Free NVIDIA GPU memory summed over all GPUs; for information only, since it moves with load"}
             gpu_name: {type: string, maxLength: 200, description: "Contract 1.12.0 and later: the first NVIDIA GPU's name as nvidia-smi reports it, such as NVIDIA GB10. Only on NVIDIA nodes. Roundhouse uses it to tell which GPUs load NVFP4"}
+            memory_bandwidth_gb_per_s: {type: number, exclusiveMinimum: 0, description: "Contract 1.13.0 and later: the memory bandwidth models are read from, in gigabytes per second: the first NVIDIA GPU's, or unified memory's on Apple silicon and the DGX Spark. Absent when Tender doesn't know the chip"}
+            memory_bandwidth_source: {type: string, enum: [spec_table, measured], description: "Contract 1.13.0 and later, with memory_bandwidth_gb_per_s: spec_table is the published figure for the chip's name; measured is Tender's own measurement"}
         links:
           type: array
           description: "Contract 1.12.0 and later: the node's direct-link ports, one entry per network interface backed by an RDMA device (RoCE or InfiniBand), such as a DGX Spark's ConnectX-7 port, which shows as two interfaces. Empty or absent when the node has none. Roundhouse pairs two nodes into a pool only when they share a link subnet"
@@ -230,7 +235,7 @@ components:
             properties:
               interface: {type: string, pattern: '^[A-Za-z0-9_.-]{1,15}$', description: Network interface name}
               address: {type: string, pattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$', description: "IPv4 address with prefix length, such as 192.0.2.1/30; absent when the interface has none"}
-              rdma_devices: {type: array, items: {type: string, pattern: '^[A-Za-z0-9_.-]+$'}, description: RDMA device names behind this interface, as NCCL_IB_HCA takes them}
+              rdma_devices: {type: array, items: {type: string, pattern: '^[A-Za-z0-9_.-]+$'}, description: "RDMA device names behind this interface, as NCCL_IB_HCA takes them"}
               speed_mbps: {type: integer, minimum: 0}
               up: {type: boolean}
         pool_ranks:

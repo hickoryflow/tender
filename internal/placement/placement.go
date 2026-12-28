@@ -220,7 +220,7 @@ func noDownload(m contract.PlacedModel) bool {
 // Endpoint is the proxy's lookup: the local base URL of a model that is ready
 // or draining. A draining model stays routable so the proxy can answer 503
 // for it while its running requests finish.
-func (l *Loop) Endpoint(name string) (string, bool) {
+func (l *Loop) Endpoint(name string) (string, contract.RuntimeName, bool) {
 	l.mu.Lock()
 	m := l.models[name]
 	ok := m != nil && (m.state == contract.StateReady || m.state == contract.StateDraining) && !isWorker(m.spec)
@@ -230,9 +230,10 @@ func (l *Loop) Endpoint(name string) (string, bool) {
 	}
 	l.mu.Unlock()
 	if ad == nil {
-		return "", false
+		return "", "", false
 	}
-	return ad.Endpoint(name)
+	base, ok := ad.Endpoint(name)
+	return base, ad.Name(), ok
 }
 
 // ModelCrashed records that a model's runtime process exited and is being

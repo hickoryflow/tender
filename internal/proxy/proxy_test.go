@@ -67,11 +67,14 @@ func newFixture(t *testing.T, handler http.HandlerFunc) *fixture {
 	p := New(Config{
 		NodeID:        nodeID,
 		RoundhouseKey: pub,
-		Lookup: func(model string) (string, bool) {
-			if model == "missing" {
-				return "", false
+		Lookup: func(model string) (string, contract.RuntimeName, bool) {
+			switch {
+			case model == "missing":
+				return "", "", false
+			case strings.HasPrefix(model, "vllm"):
+				return rt.URL, contract.VLLM, true
 			}
-			return rt.URL, true
+			return rt.URL, contract.LlamaCpp, true
 		},
 		Logger: slog.New(slog.NewTextHandler(logs, nil)),
 	})
@@ -153,7 +156,7 @@ func TestSignedRequestStreamsEachChunkAsItArrives(t *testing.T) {
 	sc := bufio.NewScanner(resp.Body)
 	var events []string
 	for sc.Scan() {
-		if line := sc.Text(); line != "" {
+		if line := sc.Text(); line != "" && !strings.HasPrefix(line, timingsPrefix) {
 			events = append(events, line)
 			if len(events) <= 3 {
 				select {
@@ -187,6 +190,9 @@ func TestEmbeddingsPassThrough(t *testing.T) {
 	resp, got := f.do(PathEmbeddings, f.token(validClaims("embed")), body)
 	if resp.StatusCode != 200 || got != body {
 		t.Fatalf("status %d body %q", resp.StatusCode, got)
+	}
+	if ms, err := strconv.ParseFloat(resp.Header.Get("X-Tender-Duration-Ms"), 64); err != nil || ms < 0 {
+		t.Fatalf("X-Tender-Duration-Ms = %q", resp.Header.Get("X-Tender-Duration-Ms"))
 	}
 }
 
@@ -468,5 +474,88 @@ func TestNoStoreWritesNothingToDisk(t *testing.T) {
 	f.do(PathChatCompletions, f.token(validClaims("qwen")), `{"model":"qwen","messages":[]}`)
 	if _, ok := runtimeBody["cache_prompt"]; ok {
 		t.Errorf("cache_prompt added without no_store: %v", runtimeBody)
+	}
+}
+
+// A streamed chat completion gains one timings comment before [DONE] and is
+// otherwise unchanged. For vLLM and MLX the proxy asks for usage and drops the
+// usage chunk, unless the caller asked for it; llama.cpp requests go out as
+// sent, and its own timings are used.
+func TestStreamTimings(t *testing.T) {
+	const (
+		role  = `data: {"choices":[{"delta":{"role":"assistant"}}]}`
+		think = `data: {"choices":[{"delta":{"reasoning":"hm"}}]}`
+		text  = `data: {"choices":[{"delta":{"content":"hi"}}]}`
+		usage = `data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}`
+		llama = `data: {"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"prompt_n":5,"prompt_ms":12.34,"predicted_n":3,"predicted_ms":45.6}}`
+	)
+	var gotOpts string
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model   string          `json:"model"`
+			Options json.RawMessage `json:"stream_options"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		gotOpts = string(body.Options)
+		w.Header().Set("Content-Type", "text/event-stream")
+		send := func(s string) { io.WriteString(w, s+"\n\n"); w.(http.Flusher).Flush() }
+		send(role)
+		time.Sleep(30 * time.Millisecond) // the time to first token
+		send(think)
+		time.Sleep(20 * time.Millisecond)
+		send(text)
+		if strings.HasPrefix(body.Model, "vllm") {
+			if strings.Contains(gotOpts, `"include_usage":true`) {
+				send(usage)
+			}
+		} else {
+			send(llama)
+		}
+		send("data: [DONE]")
+	})
+	run := func(model, body string) (events []string, tm Timings) {
+		t.Helper()
+		resp, got := f.do(PathChatCompletions, f.token(validClaims(model)), body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("status %d", resp.StatusCode)
+		}
+		for _, e := range strings.Split(strings.TrimSpace(got), "\n\n") {
+			if j, ok := strings.CutPrefix(e, timingsPrefix); ok {
+				if err := json.Unmarshal([]byte(j), &tm); err != nil {
+					t.Fatalf("timings %q: %v", j, err)
+				}
+				e = "timings"
+			}
+			events = append(events, e)
+		}
+		return events, tm
+	}
+	check := func(name string, events, want []string) {
+		t.Helper()
+		if strings.Join(events, "|") != strings.Join(want, "|") {
+			t.Errorf("%s: events\n%q\nwant\n%q", name, events, want)
+		}
+	}
+
+	events, tm := run("vllm-a", `{"model":"vllm-a","stream":true,"stream_options":{"continuous_usage_stats":false}}`)
+	if gotOpts != `{"continuous_usage_stats":false,"include_usage":true}` {
+		t.Errorf("stream_options sent = %s, want include_usage added and the caller's option kept", gotOpts)
+	}
+	check("vllm", events, []string{role, think, text, "timings", "data: [DONE]"})
+	if tm.Source != "proxy" || tm.PromptTokens == nil || *tm.PromptTokens != 7 || *tm.CompletionTokens != 2 ||
+		tm.TTFTMS < 30 || tm.PromptMS != tm.TTFTMS || tm.CompletionMS < 20 || tm.CompletionMS > tm.TTFTMS+1000 {
+		t.Errorf("vllm timings = %+v", tm)
+	}
+
+	events, _ = run("vllm-a", `{"model":"vllm-a","stream":true,"stream_options":{"include_usage":true}}`)
+	check("vllm, caller asked for usage", events, []string{role, think, text, usage, "timings", "data: [DONE]"})
+
+	events, tm = run("qwen", `{"model":"qwen","stream":true}`)
+	if gotOpts != "" {
+		t.Errorf("llama.cpp request got stream_options %s", gotOpts)
+	}
+	check("llama.cpp", events, []string{role, think, text, llama, "timings", "data: [DONE]"})
+	if tm.Source != "runtime" || *tm.PromptTokens != 5 || tm.PromptMS != 12.3 || *tm.CompletionTokens != 3 || tm.CompletionMS != 45.6 || tm.TTFTMS < 30 {
+		t.Errorf("llama.cpp timings = %+v", tm)
 	}
 }

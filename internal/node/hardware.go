@@ -37,6 +37,15 @@ func ReadHardware(modelDir string) contract.Hardware {
 		hw.GPUUtilizationPercent = nvidiaUtilization()
 		hw.GPUName = nvidiaName()
 	}
+	chip := hw.GPUName
+	if hw.Accelerator == "apple" {
+		if out, err := exec.Command("sysctl", "-n", "machdep.cpu.brand_string").Output(); err == nil {
+			chip = strings.TrimSpace(string(out))
+		}
+	}
+	if bw := MemoryBandwidth(chip); bw > 0 {
+		hw.MemoryBandwidthGBPerS, hw.MemoryBandwidthSource = bw, "spec_table"
+	}
 	var st syscall.Statfs_t
 	if syscall.Statfs(modelDir, &st) == nil {
 		hw.DiskFreeMB = int64(st.Bavail) * int64(st.Bsize) >> 20
@@ -70,6 +79,47 @@ func NvidiaMemory() (total, free int64) {
 		}
 	}
 	return total, free
+}
+
+// bandwidthGBPerS is published memory bandwidth in GB/s, by the name nvidia-smi
+// or Apple's machdep.cpu.brand_string gives, without "NVIDIA " and "GeForce ".
+// Names match exactly, so an RTX 4080 SUPER never takes the RTX 4080's figure.
+// Chips whose binned versions differ, such as the M3 Max and M4 Max, are left
+// out: the name alone doesn't say which one it is.
+var bandwidthGBPerS = map[string]float64{
+	"GB10":              273, // DGX Spark
+	"RTX 5090":          1792,
+	"RTX 5080":          960,
+	"RTX 5070 Ti":       896,
+	"RTX 5070":          672,
+	"RTX 4090":          1008,
+	"RTX 4080 SUPER":    736,
+	"RTX 4080":          716.8,
+	"RTX 4070 Ti SUPER": 672,
+	"RTX 4070 Ti":       504,
+	"RTX 4070":          504,
+	"RTX 3090 Ti":       1008,
+	"RTX 3090":          936,
+	"Apple M1":          68.25,
+	"Apple M1 Pro":      200,
+	"Apple M1 Max":      400,
+	"Apple M1 Ultra":    800,
+	"Apple M2":          100,
+	"Apple M2 Pro":      200,
+	"Apple M2 Max":      400,
+	"Apple M2 Ultra":    800,
+	"Apple M3":          100,
+	"Apple M3 Pro":      150,
+	"Apple M3 Ultra":    819,
+	"Apple M4":          120,
+	"Apple M4 Pro":      273,
+}
+
+// MemoryBandwidth is the chip's memory bandwidth in GB/s from the spec table,
+// or 0 when the table doesn't know it.
+func MemoryBandwidth(chip string) float64 {
+	chip = strings.TrimPrefix(strings.TrimSpace(chip), "NVIDIA ")
+	return bandwidthGBPerS[strings.TrimPrefix(chip, "GeForce ")]
 }
 
 // nvidiaName is the first GPU's name, such as "NVIDIA GB10", or "".

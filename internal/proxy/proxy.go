@@ -28,6 +28,14 @@
 // llama.cpp adapter must start the server without --slot-save-path,
 // --lookup-cache-dynamic or --log-file, so nothing about a no_store prompt
 // reaches the disk. vLLM and mlx_lm.server ignore the unknown field.
+//
+// # Timings
+//
+// A streamed chat reply gains one ": tender-timings" SSE comment before
+// "data: [DONE]" (see Timings). For vLLM and mlx_lm the proxy sets
+// stream_options.include_usage when the caller didn't, to get token counts,
+// and drops the usage-only chunk that answers it. An embeddings reply gets an
+// X-Tender-Duration-Ms header.
 package proxy
 
 import (
@@ -43,6 +51,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -60,9 +69,9 @@ const (
 const DefaultMaxBodyBytes = 64 << 20
 
 // Lookup returns the local OpenAI-compatible base URL serving model, such as
-// http://127.0.0.1:41001, or ok=false when no runtime serves it. It has the
-// shape of runtime.Adapter.Endpoint.
-type Lookup func(model string) (baseURL string, ok bool)
+// http://127.0.0.1:41001, and the runtime behind it, or ok=false when no
+// runtime serves it.
+type Lookup func(model string) (baseURL string, rt contract.RuntimeName, ok bool)
 
 // Config configures a Proxy. NodeID, RoundhouseKey and Lookup are required.
 type Config struct {
@@ -101,6 +110,16 @@ type Proxy struct {
 
 type targetKey struct{}
 
+// forward is what ModifyResponse needs to know about one request.
+type forward struct {
+	path       string
+	stream     bool
+	stripUsage bool // the proxy added stream_options.include_usage
+	at         time.Time
+}
+
+type forwardKey struct{}
+
 // New returns a Proxy for cfg.
 func New(cfg Config) *Proxy {
 	if cfg.Logger == nil {
@@ -134,6 +153,21 @@ func New(cfg Config) *Proxy {
 		},
 		Transport:     cfg.Transport,
 		FlushInterval: -1,
+		ModifyResponse: func(resp *http.Response) error {
+			f, _ := resp.Request.Context().Value(forwardKey{}).(*forward)
+			if f == nil || resp.StatusCode != http.StatusOK {
+				return nil
+			}
+			switch {
+			case f.path == PathEmbeddings:
+				resp.Header.Set("X-Tender-Duration-Ms", strconv.FormatFloat(float64(time.Since(f.at))/1e6, 'f', 1, 64))
+			case f.stream && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream"):
+				resp.Body = newTimingsReader(resp.Body, f.at, time.Now, f.stripUsage)
+				resp.Header.Del("Content-Length")
+				resp.ContentLength = -1
+			}
+			return nil
+		},
 		// The default logger would print transport errors; ErrorHandler
 		// reports them as lifecycle lines instead.
 		ErrorLog: log.New(io.Discard, "", 0),
@@ -291,7 +325,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var head struct {
-		Model string `json:"model"`
+		Model         string `json:"model"`
+		Stream        bool   `json:"stream"`
+		StreamOptions struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
 	}
 	if err := json.Unmarshal(body, &head); err != nil || head.Model == "" {
 		writeError(sw, http.StatusBadRequest, "body must be a JSON object with a model")
@@ -302,7 +340,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(sw, http.StatusUnauthorized, "token is for another model")
 		return
 	}
-	base, ok := p.cfg.Lookup(claims.Model)
+	base, rt, ok := p.cfg.Lookup(claims.Model)
 	if !ok {
 		writeError(sw, http.StatusNotFound, "model not loaded on this node")
 		return
@@ -312,8 +350,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(sw, http.StatusServiceUnavailable, "runtime unavailable")
 		return
 	}
-	if claims.NoStore || p.cfg.Rewrite != nil {
-		if body, err = p.rewrite(claims, body); err != nil {
+	// The timings need token counts, which vLLM and mlx_lm send only when
+	// asked. llama-server puts its own timings on that same chunk, so its
+	// requests are left as they are.
+	fw := &forward{path: r.URL.Path, stream: r.URL.Path == PathChatCompletions && head.Stream}
+	fw.stripUsage = fw.stream && !head.StreamOptions.IncludeUsage && (rt == contract.VLLM || rt == contract.MLX)
+	if claims.NoStore || p.cfg.Rewrite != nil || fw.stripUsage {
+		if body, err = p.rewrite(claims, body, fw.stripUsage); err != nil {
 			writeError(sw, http.StatusBadRequest, "body must be a JSON object with a model")
 			return
 		}
@@ -326,19 +369,28 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// by panicking with http.ErrAbortHandler.
 	defer p.release(claims.Model)
 
-	r = r.WithContext(context.WithValue(r.Context(), targetKey{}, target))
+	fw.at = time.Now()
+	ctx := context.WithValue(r.Context(), targetKey{}, target)
+	r = r.WithContext(context.WithValue(ctx, forwardKey{}, fw))
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 	r.Header.Del("Content-Length")
 	p.rp.ServeHTTP(sw, r)
 }
 
-// rewrite applies Config.Rewrite to a JSON object and, for a no_store
-// request, sets "cache_prompt": false.
-func (p *Proxy) rewrite(claims contract.InferenceClaims, body []byte) ([]byte, error) {
+// rewrite applies Config.Rewrite to a JSON object, for a no_store request
+// sets "cache_prompt": false, and with usage sets
+// stream_options.include_usage, keeping the caller's other stream options.
+func (p *Proxy) rewrite(claims contract.InferenceClaims, body []byte, usage bool) ([]byte, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return nil, err
+	}
+	if usage {
+		opts := map[string]json.RawMessage{}
+		json.Unmarshal(obj["stream_options"], &opts) // absent or null leaves it empty
+		opts["include_usage"] = json.RawMessage("true")
+		obj["stream_options"], _ = json.Marshal(opts)
 	}
 	if p.cfg.Rewrite != nil {
 		p.cfg.Rewrite(claims.Model, obj)

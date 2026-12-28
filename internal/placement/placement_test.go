@@ -198,7 +198,7 @@ func TestPoolWorkerLifecycle(t *testing.T) {
 	if got := l.Loaded(); len(got) != 0 {
 		t.Errorf("models_loaded lists the worker: %+v", got)
 	}
-	if _, ok := l.Endpoint("big"); ok {
+	if _, _, ok := l.Endpoint("big"); ok {
 		t.Error("the proxy can reach the worker")
 	}
 	ranks := l.PoolRanks(ctx)
