@@ -268,7 +268,7 @@ func cuda(runtimesDir string) Check {
 	case ok:
 		return warn(name, fmt.Sprintf("%s; vLLM needs CUDA %s, and this GPU refuses forward compatibility (%s), so Tender refuses vLLM models here", found, need, c.Reason), fix)
 	}
-	return pass(name, fmt.Sprintf("%s; vLLM needs CUDA %s, so Tender sets up forward compatibility for it on the next vLLM install", found, need))
+	return pass(name, fmt.Sprintf("%s; vLLM needs CUDA %s, so Tender sets up forward compatibility for it the next time it installs vLLM or loads a vLLM model", found, need))
 }
 
 // nvidiaPCI reports whether a display or 3D controller from NVIDIA (vendor

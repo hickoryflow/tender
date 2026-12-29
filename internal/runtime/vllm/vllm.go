@@ -178,18 +178,7 @@ func (a *Adapter) Install(ctx context.Context, version string, sources []contrac
 	dir := filepath.Join(a.installRoot(), version)
 	marker, err := pyrt.ReadMarker(dir)
 	if err == nil && marker.Accelerator == accel {
-		// Installed; a driver too old for its CUDA may still need the
-		// forward-compat libraries, such as on a node installed by v0.2.20.
-		if accel == "cuda" && a.needsCompat(b.cuda) {
-			if err := a.ensureCompat(ctx, b.cuda, dir); err != nil {
-				return fmt.Errorf("vllm: %w", err)
-			}
-			if marker.Compat == "" {
-				marker.Compat = compatNote(b.cuda)
-				return pyrt.WriteMarker(dir, marker)
-			}
-		}
-		return nil
+		return a.installCompat(ctx, dir, marker)
 	}
 	var pip []string
 	switch accel {
@@ -348,6 +337,27 @@ func (a *Adapter) checkDriver(version string) error {
 	return nil
 }
 
+// installCompat sets up forward compatibility for an existing CUDA install
+// whose driver is too old for its CUDA, and records it in the install's
+// tender-install.json. An install made before Tender had forward
+// compatibility (v0.2.21) lacks it, and the placement loop calls Install only
+// for a missing version, so Load calls this too. Once ensureCompat has
+// recorded an answer, it returns at once.
+func (a *Adapter) installCompat(ctx context.Context, dir string, marker pyrt.Marker) error {
+	cuda := builds[marker.Version].cuda
+	if marker.Accelerator != "cuda" || cuda == "" || !a.needsCompat(cuda) {
+		return nil
+	}
+	if err := a.ensureCompat(ctx, cuda, dir); err != nil {
+		return fmt.Errorf("vllm: %w", err)
+	}
+	if marker.Compat == "" {
+		marker.Compat = compatNote(cuda)
+		return pyrt.WriteMarker(dir, marker)
+	}
+	return nil
+}
+
 // needsCompat reports whether the driver supports an older CUDA than cuda.
 func (a *Adapter) needsCompat(cuda string) bool {
 	_, have := a.cfg.Driver()
@@ -382,6 +392,13 @@ func OlderCUDA(a, b string) bool {
 // waits for them for as long as ctx allows. The head then loads the model
 // while the placement loop waits for Health.
 func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
+	dir, marker, err := pyrt.InstallDir(a.installRoot(), m.RuntimeVersion)
+	if err != nil {
+		return fmt.Errorf("vllm: %w", err)
+	}
+	if err := a.installCompat(ctx, dir, marker); err != nil {
+		return err
+	}
 	modelDir, err := a.models.Ready(m.Model)
 	if err != nil {
 		return fmt.Errorf("vllm: %w", err)
@@ -390,10 +407,6 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 		if fi, err := os.Stat(filepath.Join(modelDir, m.Tokenizer)); err != nil || !fi.IsDir() {
 			return fmt.Errorf("vllm: %s has no tokenizer directory %s in its files", m.Model, m.Tokenizer)
 		}
-	}
-	dir, marker, err := pyrt.InstallDir(a.installRoot(), m.RuntimeVersion)
-	if err != nil {
-		return fmt.Errorf("vllm: %w", err)
 	}
 	// The GPU share is the placement's memory over the GPU's total. A pool
 	// rank's memory is its own share of the model.

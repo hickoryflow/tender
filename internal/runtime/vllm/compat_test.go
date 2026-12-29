@@ -17,6 +17,7 @@ import (
 
 	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/download"
+	"github.com/hickoryflow/tender/internal/runtime/pyrt"
 )
 
 // fakePython stands in for the venv's Python: it "unpacks" by creating the
@@ -100,8 +101,32 @@ func TestForwardCompat(t *testing.T) {
 		}
 	}
 
+	// An install made before Tender had forward compatibility (v0.2.21) gets
+	// it when a model loads, since the placement loop doesn't reinstall a
+	// version it already has.
+	t.Setenv("TENDER_FAKE_PROBE", "0 13020")
+	rt := t.TempDir()
+	old := filepath.Join(rt, "vllm", PinnedVersion)
+	if err := os.MkdirAll(filepath.Join(old, "venv", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, "venv", "bin", "python"), []byte(fakePython), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := pyrt.WriteMarker(old, pyrt.Marker{Version: PinnedVersion, Accelerator: "cuda", Packages: "vllm " + PinnedVersion, CUDA: "13.2"}); err != nil {
+		t.Fatal(err)
+	}
+	a := New(Config{RuntimeDir: rt, ModelDir: t.TempDir(), Driver: func() (string, string) { return "580.196.07", "13.0" }})
+	a.Load(context.Background(), model) // fails later: the model has no files
+	if rec, ok := ReadCompat(rt, "13.2"); !ok || !rec.Usable {
+		t.Errorf("Load on an old install: compat recorded %v %+v", ok, rec)
+	}
+	if m, err := pyrt.ReadMarker(old); err != nil || m.Compat == "" {
+		t.Errorf("Load on an old install: marker %+v %v, want compat noted", m, err)
+	}
+
 	// A driver that supports the runtime's CUDA needs no compat at all.
-	a := New(Config{RuntimeDir: t.TempDir(), Driver: func() (string, string) { return "595.112.13", "13.2" }})
+	a = New(Config{RuntimeDir: t.TempDir(), Driver: func() (string, string) { return "595.112.13", "13.2" }})
 	if a.needsCompat("13.2") || a.compatLib("13.2") != "" {
 		t.Error("a 13.2 driver gets the compat libraries")
 	}
