@@ -235,3 +235,7 @@ func (a *Adapter) RewriteRequest(model string, body map[string]json.RawMessage) 
 		delete(body, "draft_model")
 	}
 }
+
+// Slots is 1: mlx_lm's server generates for one request at a time
+// (contract 1.19.0).
+func (a *Adapter) Slots(ctx context.Context, m contract.PlacedModel) (int, bool) { return 1, true }

@@ -311,6 +311,9 @@ func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 		PoolRanks:        n.loop.PoolRanks(ctx),
 	}
 	hb.Hardware.CPUPercent = n.cpu.percent(ctx)
+	for i := range hb.ModelsLoaded {
+		hb.ModelsLoaded[i].InFlight = n.proxy.ModelQueueDepth(hb.ModelsLoaded[i].Model)
+	}
 	failed := map[contract.RuntimeName]bool{}
 	for _, m := range hb.ModelsLoaded {
 		if m.State == contract.StateFailed {

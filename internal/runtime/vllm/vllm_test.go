@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -87,6 +88,11 @@ func TestRealModelOnCPU(t *testing.T) {
 		t.Logf("%s: pid %d, %d processes in its group, ready in %v, replied %q",
 			round, pid, len(group(pid)), time.Since(start).Round(time.Second), text)
 		chat(t, base, "another/model", "hi", http.StatusNotFound)
+		slots, ok := a.Slots(ctx, m)
+		t.Logf("%s: slots %d %v", round, slots, ok)
+		if !ok || slots < 1 || slots > 128 {
+			t.Errorf("%s: Slots = %d %v, want vLLM's logged concurrency, at most 128 on CPU", round, slots, ok)
+		}
 		checkProcess(t, pid)
 		return pid
 	}
@@ -239,5 +245,40 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// slots: the last concurrency vLLM logged, rounded down, at least 1 and at
+// most vLLM's own max_num_seqs default for the hardware.
+func TestSlots(t *testing.T) {
+	const line = "(EngineCore pid=1) INFO kv_cache_utils.py:1218] GPU KV cache size: 1,234,567 tokens, Maximum concurrency for 32,768 tokens per request: %sx\n"
+	for _, c := range []struct {
+		conc  string
+		accel string
+		memMB int64
+		name  string
+		cc    string
+		world int
+		want  int
+	}{
+		{"37.68", "cuda", 124_000, "NVIDIA GB10", "12.1", 1, 37},
+		{"0.40", "cuda", 24_000, "NVIDIA GeForce RTX 4090", "8.9", 1, 1},
+		{"900.00", "cuda", 124_000, "NVIDIA GB10", "12.1", 1, 256}, // GB10 stays on the small tier
+		{"2000.00", "cuda", 81_559, "NVIDIA H100 80GB HBM3", "9.0", 1, 1024},
+		{"900.00", "cuda", 81_920, "NVIDIA A100-SXM4-80GB", "8.0", 1, 256},
+		{"2000.00", "cuda", 183_000, "NVIDIA B200", "10.0", 1, 1024},
+		{"900.00", "cpu", 0, "", "", 2, 256},
+	} {
+		log := fmt.Sprintf(line, "3.00") + "restarted\n" + fmt.Sprintf(line, c.conc)
+		conc, ok := maxConcurrency(log)
+		if !ok {
+			t.Fatalf("%s: no concurrency read", c.conc)
+		}
+		if got := min(max(int(conc), 1), maxNumSeqs(c.accel, c.memMB, c.name, c.cc, c.world)); got != c.want {
+			t.Errorf("%s on %s: slots %d, want %d", c.conc, c.name, got, c.want)
+		}
+	}
+	if _, ok := maxConcurrency("INFO started\n"); ok {
+		t.Error("a log without the line gave a concurrency")
 	}
 }

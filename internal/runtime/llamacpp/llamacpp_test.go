@@ -139,6 +139,9 @@ func TestRealModelLoadUnloadReload(t *testing.T) {
 		base, _ := a.Endpoint(m.Model)
 		text := complete(t, base, marker+" Once upon a time")
 		t.Logf("%s: pid %d at %s completed %q", round, pid, base, text)
+		if slots, ok := a.Slots(ctx, m); !ok || slots < 1 {
+			t.Errorf("%s: Slots = %d %v, want llama-server's total_slots", round, slots, ok)
+		}
 		if runtime.GOOS == "linux" {
 			// The real process got the flags the unit test checks.
 			args := procStrings(t, pid, "cmdline")[1:]

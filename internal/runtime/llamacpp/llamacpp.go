@@ -5,8 +5,10 @@ package llamacpp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -525,4 +527,30 @@ func freePort() (int, error) {
 	}
 	defer l.Close()
 	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+// Slots is how many requests llama-server runs at once: total_slots from GET
+// /props (contract 1.19.0). Tender passes no --parallel, so it is
+// llama-server's own default.
+func (a *Adapter) Slots(ctx context.Context, m contract.PlacedModel) (int, bool) {
+	base, ok := a.Endpoint(m.Model)
+	if !ok {
+		return 0, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/props", nil)
+	if err != nil {
+		return 0, false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	var props struct {
+		TotalSlots int `json:"total_slots"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&props) != nil || props.TotalSlots < 1 {
+		return 0, false
+	}
+	return props.TotalSlots, true
 }

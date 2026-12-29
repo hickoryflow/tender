@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.18.0"
+const ContractVersion = "1.19.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -131,6 +131,10 @@ type LoadedModel struct {
 	State           ModelState  `json:"state,omitempty"`
 	// Contract 1.17.0: completion tokens served since the model loaded.
 	GeneratedTokensTotal int64 `json:"generated_tokens_total"`
+	// Contract 1.19.0: requests the runtime runs at once (0: unknown), and
+	// the proxy's requests for this model not yet finished.
+	Slots    int `json:"slots,omitempty"`
+	InFlight int `json:"in_flight"`
 }
 
 type HeartbeatReply struct {

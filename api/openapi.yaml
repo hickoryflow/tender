@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.18.0
+  version: 1.19.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -296,6 +296,8 @@ components:
               context: {type: integer, minimum: 0}
               tokens_per_second: {type: number, minimum: 0}
               generated_tokens_total: {type: integer, minimum: 0, description: "Contract 1.17.0 and later: completion tokens this model has generated since it loaded, counted as streamed tokens pass and corrected upward by the final usage, so it never goes down while the model stays loaded. It starts again from 0 when the model or Tender restarts. Only the head of a pooled model sends it. Roundhouse takes the rate from the change between heartbeats and reads a decrease as a restart"}
+              slots: {type: integer, minimum: 1, description: "Contract 1.19.0 and later: how many requests this model runs at once before its runtime queues the rest. llamacpp: total_slots from llama-server's GET /props. vllm: how many requests of the full context length its KV cache holds at once, as vLLM logs at startup (\"Maximum concurrency for N tokens per request\"), rounded down, at least 1 and at most --max-num-seqs. mlx: 1. Only the head of a pooled model sends it. Absent when Tender can't tell"}
+              in_flight: {type: integer, minimum: 0, description: "Contract 1.19.0 and later: requests for this model the proxy has admitted and not yet finished, running or queued in the runtime, when the heartbeat was built. queue_depth is their sum over all models"}
               state: {type: string, enum: [loading, ready, draining, failed]}
         queue_depth: {type: integer, minimum: 0}
         placement_version: {type: integer, minimum: 0, description: The placement version the node has applied}

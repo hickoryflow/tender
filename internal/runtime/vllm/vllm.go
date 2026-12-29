@@ -583,3 +583,67 @@ func systemMemoryMB() (int64, error) {
 	}
 	return 0, fmt.Errorf("vllm: no MemTotal in /proc/meminfo")
 }
+
+// Slots is how many requests of the full context length vLLM's KV cache holds
+// at once (contract 1.19.0), from the last "Maximum concurrency for N tokens
+// per request: X.XXx" line in the model's log, rounded down, at least 1 and
+// at most vLLM's max_num_seqs.
+func (a *Adapter) Slots(ctx context.Context, m contract.PlacedModel) (int, bool) {
+	b, err := os.ReadFile(a.LogFile(m.Model))
+	if err != nil {
+		return 0, false
+	}
+	conc, ok := maxConcurrency(string(b))
+	if !ok {
+		return 0, false
+	}
+	world := 1
+	if m.Pool != nil {
+		world = max(m.Pool.Ranks, 1)
+	}
+	var memMB int64
+	name := ""
+	if a.accelerator() == "cuda" {
+		memMB, _ = gpuMemoryMB(ctx)
+		if smi := nvidia.SMI(); smi != "" {
+			if out, err := exec.CommandContext(ctx, smi, "--query-gpu=name", "--format=csv,noheader").Output(); err == nil {
+				name, _, _ = strings.Cut(strings.TrimSpace(string(out)), "\n")
+			}
+		}
+	}
+	return min(max(int(conc), 1), maxNumSeqs(a.accelerator(), memMB, name, nvidia.ComputeCapability(), world)), true
+}
+
+// maxConcurrency reads the last KV cache concurrency vLLM logged.
+func maxConcurrency(log string) (float64, bool) {
+	const marker = " tokens per request: "
+	i := strings.LastIndex(log, "Maximum concurrency for ")
+	if i < 0 {
+		return 0, false
+	}
+	line, _, _ := strings.Cut(log[i:], "\n")
+	_, rest, ok := strings.Cut(line, marker)
+	if !ok {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(rest), "x"), 64)
+	return v, err == nil && v >= 0
+}
+
+// maxNumSeqs is vLLM's default max_num_seqs for its OpenAI server, which
+// Tender never sets, as EngineArgs.get_batch_defaults in vLLM 0.35.0 and
+// 0.36.0 picks it: 128 per rank on CPU; on CUDA 1024 with 160 GiB of GPU
+// memory or more, or 70 GiB or more on a GPU that is neither an A100 nor a
+// GB10 (compute capability 12.1); 256 otherwise.
+func maxNumSeqs(accel string, gpuMB int64, gpuName, cc string, world int) int {
+	if accel != "cuda" {
+		return 128 * world
+	}
+	switch {
+	case gpuMB >= 160<<10:
+		return 1024
+	case gpuMB >= 70<<10 && !strings.Contains(strings.ToLower(gpuName), "a100") && cc != "12.1":
+		return 1024
+	}
+	return 256
+}

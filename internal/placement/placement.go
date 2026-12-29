@@ -95,6 +95,7 @@ type model struct {
 	tps        float64
 	restarting bool  // a ready model whose runtime crashed and is coming back
 	generated  int64 // completion tokens served since this load began
+	slots      int   // requests the runtime runs at once; 0 when unknown
 }
 
 // New returns a loop whose applied version is the one in the state file.
@@ -147,7 +148,7 @@ func (l *Loop) Loaded() []contract.LoadedModel {
 		}
 		out = append(out, contract.LoadedModel{
 			Model: name, Runtime: m.spec.Runtime, Context: m.spec.Context,
-			TokensPerSecond: m.tps, State: m.state, GeneratedTokensTotal: m.generated,
+			TokensPerSecond: m.tps, State: m.state, GeneratedTokensTotal: m.generated, Slots: m.slots,
 		})
 	}
 	slices.SortFunc(out, func(a, b contract.LoadedModel) int { return strings.Compare(a.Model, b.Model) })
@@ -798,9 +799,17 @@ func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
 	if err != nil {
 		return withLogTail(err, logPath, logStart)
 	}
+	slots := 0
+	if s, ok := ad.(interface {
+		Slots(ctx context.Context, m contract.PlacedModel) (int, bool)
+	}); ok {
+		if n, ok := s.Slots(ctx, m); ok {
+			slots = n
+		}
+	}
 	l.mu.Lock()
 	mm := l.models[m.Model]
-	mm.state, mm.tps = contract.StateReady, tps
+	mm.state, mm.tps, mm.slots = contract.StateReady, tps, slots
 	l.mu.Unlock()
 	l.report(contract.Event{Type: contract.EventReady, Model: m.Model, Runtime: m.Runtime, TokensPerSecond: tps})
 	l.cfg.Logger.Info("placement: ready", "model", m.Model, "tokens_per_second", tps)
