@@ -84,15 +84,18 @@ func DeleteModelFiles(dir, model string) (freed int64, found bool, err error) {
 	}
 	base := strings.ReplaceAll(model, "/", "--")
 	dl := filepath.Join(dir, ".downloads")
+	tok := filepath.Join(dir, ".tokenizers") // pyrt.TokenizersDir, contract 1.18.0
 	paths := []string{
 		filepath.Join(dir, base+".gguf"), filepath.Join(dir, base+".gguf.sha256"), filepath.Join(dir, base+".gguf.part"),
 		filepath.Join(dir, base+".gguf.part.pieces"),
 		filepath.Join(dir, base), filepath.Join(dir, base+".sha256"), filepath.Join(dir, ".tmp-"+base),
 		filepath.Join(dl, base+".gguf.tar"), filepath.Join(dl, base+".gguf.tar.part"), filepath.Join(dl, base+".gguf.tar.part.pieces"),
 		filepath.Join(dl, base+".tar"), filepath.Join(dl, base+".tar.part"), filepath.Join(dl, base+".tar.part.pieces"),
+		filepath.Join(tok, base), filepath.Join(tok, base+".sha256"), filepath.Join(tok, ".tmp-"+base),
+		filepath.Join(dl, base+".tokenizer.tar"), filepath.Join(dl, base+".tokenizer.tar.part"), filepath.Join(dl, base+".tokenizer.tar.part.pieces"),
 	}
 	for _, p := range paths {
-		if parent := filepath.Dir(p); parent != filepath.Clean(dir) && parent != filepath.Clean(dl) {
+		if parent := filepath.Dir(p); parent != filepath.Clean(dir) && parent != filepath.Clean(dl) && parent != filepath.Clean(tok) {
 			return 0, false, fmt.Errorf("bad model name %q", model)
 		}
 	}

@@ -248,7 +248,7 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 // its parser adds the --disable- form of every --enable- flag), and
 // --enable-log-outputs, --kv-offloading-size and --kv-transfer-config, which
 // log outputs or move KV data out of memory, are never passed.
-func serverArgs(modelDir string, m contract.PlacedModel, port int, gpuUtil string) []string {
+func serverArgs(modelDir, tokenizer string, m contract.PlacedModel, port int, gpuUtil string) []string {
 	model, ctxSize, reasoningParser := m.Model, m.Context, m.ReasoningParser
 	args := []string{
 		"serve", modelDir,
@@ -275,8 +275,8 @@ func serverArgs(modelDir string, m contract.PlacedModel, port int, gpuUtil strin
 	if m.TokenizerMode != "" {
 		args = append(args, "--tokenizer-mode", m.TokenizerMode)
 	}
-	if m.Tokenizer != "" {
-		args = append(args, "--tokenizer", filepath.Join(modelDir, m.Tokenizer))
+	if tokenizer != "" {
+		args = append(args, "--tokenizer", tokenizer)
 	}
 	return args
 }
@@ -403,8 +403,17 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	if err != nil {
 		return fmt.Errorf("vllm: %w", err)
 	}
-	if m.Tokenizer != "" {
-		if fi, err := os.Stat(filepath.Join(modelDir, m.Tokenizer)); err != nil || !fi.IsDir() {
+	// The tokenizer folder is inside the model's files, or since contract
+	// 1.18.0 its own download beside them.
+	tokenizer := ""
+	switch {
+	case m.TokenizerSource != "":
+		if tokenizer, err = a.models.Tokenizer(ctx, m); err != nil {
+			return fmt.Errorf("vllm: %w", err)
+		}
+	case m.Tokenizer != "":
+		tokenizer = filepath.Join(modelDir, m.Tokenizer)
+		if fi, err := os.Stat(tokenizer); err != nil || !fi.IsDir() {
 			return fmt.Errorf("vllm: %s has no tokenizer directory %s in its files", m.Model, m.Tokenizer)
 		}
 	}
@@ -446,7 +455,7 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	build := func(port int) (supervise.Spec, error) {
 		spec := supervise.Spec{
 			Path: filepath.Join(dir, "venv", "bin", "vllm"),
-			Args: serverArgs(modelDir, m, port, gpuUtil),
+			Args: serverArgs(modelDir, tokenizer, m, port, gpuUtil),
 			Env:  env,
 			Dir:  tmp,
 		}

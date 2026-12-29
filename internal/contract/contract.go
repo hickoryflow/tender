@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.17.0"
+const ContractVersion = "1.18.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -181,6 +181,10 @@ type PlacedModel struct {
 	// directory inside the model's files, --tokenizer (contract 1.16.0).
 	TokenizerMode string `json:"tokenizer_mode,omitempty"`
 	Tokenizer     string `json:"tokenizer,omitempty"`
+	// TokenizerSource and TokenizerSHA256 (contract 1.18.0) give the
+	// tokenizer folder as its own tar, when the model's files lack it.
+	TokenizerSource string `json:"tokenizer_source,omitempty"`
+	TokenizerSHA256 string `json:"tokenizer_sha256,omitempty"`
 	// ToolCallParser is vLLM's --tool-call-parser, with
 	// --enable-auto-tool-choice (contract 1.16.0).
 	ToolCallParser string `json:"tool_call_parser,omitempty"`

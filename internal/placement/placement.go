@@ -502,7 +502,8 @@ func same(a, b contract.PlacedModel) bool {
 	return a.Runtime == b.Runtime && a.RuntimeVersion == b.RuntimeVersion &&
 		strings.EqualFold(a.SHA256, b.SHA256) && a.Context == b.Context &&
 		a.ReasoningParser == b.ReasoningParser && reflect.DeepEqual(a.Pool, b.Pool) &&
-		a.TokenizerMode == b.TokenizerMode && a.Tokenizer == b.Tokenizer && a.ToolCallParser == b.ToolCallParser &&
+		a.TokenizerMode == b.TokenizerMode && a.Tokenizer == b.Tokenizer && strings.EqualFold(a.TokenizerSHA256, b.TokenizerSHA256) &&
+		a.ToolCallParser == b.ToolCallParser &&
 		reflect.DeepEqual(a.Flare, b.Flare)
 }
 

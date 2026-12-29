@@ -162,7 +162,7 @@ func TestTokenizerSettings(t *testing.T) {
 			t.Errorf("vLLM %s mode %q tokenizer %q: CheckModel = %v, want ok %v", c.version, c.mode, c.path, err, c.ok)
 		}
 	}
-	args := strings.Join(serverArgs("/models/q", contract.PlacedModel{Model: "q", TokenizerMode: "hf", Tokenizer: "tokenizer-compat", ToolCallParser: "qwen4"}, 8000, ""), " ")
+	args := strings.Join(serverArgs("/models/q", "/models/q/tokenizer-compat", contract.PlacedModel{Model: "q", TokenizerMode: "hf", Tokenizer: "tokenizer-compat", ToolCallParser: "qwen4"}, 8000, ""), " ")
 	if !strings.Contains(args, "--enable-auto-tool-choice --tool-call-parser qwen4 --tokenizer-mode hf --tokenizer /models/q/tokenizer-compat") {
 		t.Errorf("serverArgs = %s", args)
 	}

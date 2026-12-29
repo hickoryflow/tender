@@ -117,6 +117,55 @@ func (s Models) Download(ctx context.Context, m contract.PlacedModel, progress r
 	return nil
 }
 
+// TokenizersDir holds tokenizer folders Roundhouse sends apart from a
+// model's files (contract 1.18.0), one per model, named like the model's
+// directory. A model name can't start with a dot, so no model directory
+// lands here.
+const TokenizersDir = ".tokenizers"
+
+// Tokenizer returns the directory holding m's tokenizer folder from
+// m.TokenizerSource, downloading, checking and unpacking it first unless the
+// one on disk has m.TokenizerSHA256. It never touches the model's own files.
+func (s Models) Tokenizer(ctx context.Context, m contract.PlacedModel) (string, error) {
+	model, err := s.Path(m.Model)
+	if err != nil {
+		return "", err
+	}
+	name := filepath.Base(model)
+	dir := filepath.Join(s.Dir, TokenizersDir, name)
+	sum := strings.ToLower(m.TokenizerSHA256)
+	if b, err := os.ReadFile(dir + ".sha256"); err == nil && strings.TrimSpace(string(b)) == sum {
+		return dir, nil
+	}
+	archive := filepath.Join(s.Dir, ".downloads", name+".tokenizer.tar")
+	if err := download.Fetch(ctx, s.Client, m.TokenizerSource, archive, sum, nil); err != nil {
+		return "", fmt.Errorf("tokenizer for %s: %w", m.Model, err)
+	}
+	tmp := filepath.Join(s.Dir, TokenizersDir, ".tmp-"+name)
+	if err := os.RemoveAll(tmp); err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	if err := extractArchive(archive, tmp, false); err != nil {
+		return "", fmt.Errorf("unpack tokenizer for %s: %w", m.Model, err)
+	}
+	if entries, _ := os.ReadDir(tmp); len(entries) == 0 {
+		return "", fmt.Errorf("tokenizer archive for %s is empty", m.Model)
+	}
+	os.Remove(dir + ".sha256")
+	if err := os.RemoveAll(dir); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(dir+".sha256", []byte(sum+"\n"), 0o644); err != nil {
+		return "", err
+	}
+	os.Remove(archive)
+	return dir, nil
+}
+
 // List lists the complete model directories, with the archive checksum and
 // the total size of their files.
 func (s Models) List() ([]rt.ModelFile, error) {
