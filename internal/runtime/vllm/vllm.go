@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -39,12 +40,36 @@ const PinnedVersion = "0.36.0"
 // an older driver runs the compiled kernels but can't compile the wheels'
 // PTX, so a model that needs a PTX-only kernel crashes mid-load.
 var builds = map[string]struct {
-	cpuTag, cuda string
-	parsers      []string
+	cpuTag, cuda   string
+	parsers        []string
+	tokenizerModes []string // TokenizerMode in vllm/config/model.py
+	toolParsers    []string // _TOOL_PARSERS_TO_REGISTER in vllm/tool_parsers/__init__.py
 }{
-	"0.35.0":      {"cp38", "13.2", reasoningParsers035},
-	PinnedVersion: {"cp311", "13.2", append(slices.Clone(reasoningParsers035), "ergo", "qwen4")},
+	"0.35.0": {"cp38", "13.2", reasoningParsers035, tokenizerModes035, toolParsers035},
+	PinnedVersion: {"cp311", "13.2", append(slices.Clone(reasoningParsers035), "ergo", "qwen4"),
+		append(slices.Clone(tokenizerModes035), "ergo"), append(slices.Clone(toolParsers035), "ergo", "qwen4")},
 }
+
+// toolParsers035 are the tool call parsers vLLM 0.35.0 registers.
+var toolParsers035 = strings.Fields(`apertus beam cohere_command3 cohere_command4
+	deepseek_v3 deepseek_v31 deepseek_v32 deepseek_v4 deepseek_v41 dots ernie45
+	functiongemma gemma4 gigachat3 glm45 glm47 granite granite-20b-fc granite4
+	granite_toolcall_parser hermes hf hunyuan_a13b hy_v3 hy_v4 inkling internlm
+	k2_horizon kimi_k2 kimi_k3 lfm2 ling3 llama3_json llama4_json llama4_pythonic
+	longcat mimo minicpm5 minimax_m2 minimax_m3 mistral muse muse_glimmer
+	musespark olmo3 openai phi4_mini_json plamo3 poolside_v1 pythonic
+	qwen3_coder qwen3_json qwen3_xml ripple seed_oss step3 step3p5 step5 xlam
+	zaya zaya_xml`)
+
+// tokenizerModes035 are the tokenizer modes vLLM 0.35.0 has without remote
+// code. Modes such as qwen4 load the model repository's Python, which Tender
+// never runs (no --trust-remote-code).
+var tokenizerModes035 = strings.Fields(`auto hf glm5_next alpamayo2_super hy_v4
+	mistral deepseek_v32 deepseek_v4 inkling kimi_k3 cohere`)
+
+// tokenizerPath is a placement's tokenizer: a directory inside the model's
+// files whose segments don't start with a dot, so it can't leave them.
+var tokenizerPath = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$`)
 
 // Config says where the adapter keeps its files.
 type Config struct {
@@ -150,13 +175,20 @@ func (a *Adapter) Install(ctx context.Context, version string, sources []contrac
 		return fmt.Errorf("vllm: installing from runtime_source is not supported; vLLM installs from PyPI")
 	}
 	accel := a.accelerator()
-	if accel == "cuda" {
-		if err := a.checkDriver(version); err != nil {
-			return fmt.Errorf("vllm: %w", err)
-		}
-	}
 	dir := filepath.Join(a.installRoot(), version)
-	if m, err := pyrt.ReadMarker(dir); err == nil && m.Accelerator == accel {
+	marker, err := pyrt.ReadMarker(dir)
+	if err == nil && marker.Accelerator == accel {
+		// Installed; a driver too old for its CUDA may still need the
+		// forward-compat libraries, such as on a node installed by v0.2.20.
+		if accel == "cuda" && a.needsCompat(b.cuda) {
+			if err := a.ensureCompat(ctx, b.cuda, dir); err != nil {
+				return fmt.Errorf("vllm: %w", err)
+			}
+			if marker.Compat == "" {
+				marker.Compat = compatNote(b.cuda)
+				return pyrt.WriteMarker(dir, marker)
+			}
+		}
 		return nil
 	}
 	var pip []string
@@ -184,16 +216,22 @@ func (a *Adapter) Install(ctx context.Context, version string, sources []contrac
 	if err != nil {
 		return fmt.Errorf("vllm install: %w", err)
 	}
-	if accel == "cuda" {
-		// The driver can be too old for the CUDA build in the wheel.
-		ok, err := pyrt.Python(ctx, dir, "import torch; print(torch.cuda.is_available())")
-		if err != nil || ok != "True" {
-			return fmt.Errorf("vllm install: the CUDA build of torch finds no usable GPU; update the NVIDIA driver to one that supports %s (%v)", pkgs, err)
-		}
-	}
 	m := pyrt.Marker{Version: version, Accelerator: accel, Packages: pkgs}
 	if accel == "cuda" {
 		m.CUDA = b.cuda
+		if a.needsCompat(b.cuda) {
+			if err := a.ensureCompat(ctx, b.cuda, dir); err != nil {
+				return fmt.Errorf("vllm install: %w", err)
+			}
+			m.Compat = compatNote(b.cuda)
+		}
+		// The driver can be too old for the CUDA build in the wheel.
+		cmd := exec.CommandContext(ctx, filepath.Join(dir, "venv", "bin", "python"), "-I", "-c", "import torch; print(torch.cuda.is_available())")
+		cmd.Env, cmd.Dir = withLib(pyrt.Env(), a.compatLib(b.cuda)), dir
+		out, err := cmd.Output()
+		if err != nil || strings.TrimSpace(string(out)) != "True" {
+			return fmt.Errorf("vllm install: the CUDA build of torch finds no usable GPU; update the NVIDIA driver to one that supports %s (%v)", pkgs, err)
+		}
 	}
 	return pyrt.WriteMarker(dir, m)
 }
@@ -221,7 +259,8 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 // its parser adds the --disable- form of every --enable- flag), and
 // --enable-log-outputs, --kv-offloading-size and --kv-transfer-config, which
 // log outputs or move KV data out of memory, are never passed.
-func serverArgs(modelDir, model string, port, ctxSize int, gpuUtil, reasoningParser string) []string {
+func serverArgs(modelDir string, m contract.PlacedModel, port int, gpuUtil string) []string {
+	model, ctxSize, reasoningParser := m.Model, m.Context, m.ReasoningParser
 	args := []string{
 		"serve", modelDir,
 		"--served-model-name", model,
@@ -238,6 +277,17 @@ func serverArgs(modelDir, model string, port, ctxSize int, gpuUtil, reasoningPar
 	}
 	if reasoningParser != "" {
 		args = append(args, "--reasoning-parser", reasoningParser)
+	}
+	if m.ToolCallParser != "" {
+		// Without both flags a chat with tools gets the raw tool-call markup
+		// as content.
+		args = append(args, "--enable-auto-tool-choice", "--tool-call-parser", m.ToolCallParser)
+	}
+	if m.TokenizerMode != "" {
+		args = append(args, "--tokenizer-mode", m.TokenizerMode)
+	}
+	if m.Tokenizer != "" {
+		args = append(args, "--tokenizer", filepath.Join(modelDir, m.Tokenizer))
 	}
 	return args
 }
@@ -269,19 +319,44 @@ func (a *Adapter) CheckModel(m contract.PlacedModel) error {
 	if m.ReasoningParser != "" && !slices.Contains(b.parsers, m.ReasoningParser) {
 		return fmt.Errorf("model %s asks for reasoning parser %q, which vLLM %s does not have", m.Model, m.ReasoningParser, m.RuntimeVersion)
 	}
+	if m.ToolCallParser != "" && !slices.Contains(b.toolParsers, m.ToolCallParser) {
+		return fmt.Errorf("model %s asks for tool call parser %q, which vLLM %s does not have", m.Model, m.ToolCallParser, m.RuntimeVersion)
+	}
+	if m.TokenizerMode != "" && !slices.Contains(b.tokenizerModes, m.TokenizerMode) {
+		return fmt.Errorf("model %s asks for tokenizer mode %q, which vLLM %s does not have without remote code", m.Model, m.TokenizerMode, m.RuntimeVersion)
+	}
+	if m.Tokenizer != "" && !tokenizerPath.MatchString(m.Tokenizer) {
+		return fmt.Errorf("model %s asks for tokenizer %q, which is not a directory inside the model", m.Model, m.Tokenizer)
+	}
 	return nil
 }
 
 // checkDriver refuses a driver that supports an older CUDA than version's
-// wheels. A driver nvidia-smi doesn't describe is left to Install's checks.
+// wheels only once this GPU has refused forward compatibility (compat.go);
+// until Tender has tried it, Install does. A driver nvidia-smi doesn't
+// describe is left to Install's checks.
 func (a *Adapter) checkDriver(version string) error {
 	need := builds[version].cuda
-	driver, cuda := a.cfg.Driver()
-	if cuda == "" || !OlderCUDA(cuda, need) {
+	if !a.needsCompat(need) {
 		return nil
 	}
-	return fmt.Errorf("NVIDIA driver %s supports CUDA %s; vLLM %s for %s-%s needs CUDA %s. Update the NVIDIA driver, or use a GGUF version of this model",
-		driver, cuda, version, runtime.GOOS, runtime.GOARCH, need)
+	if c, ok := ReadCompat(a.cfg.RuntimeDir, need); ok && !c.Usable {
+		_, have := a.cfg.Driver()
+		return fmt.Errorf("driver CUDA %s is older than runtime CUDA %s and %w (%s). Update the NVIDIA driver, or use a GGUF version of this model",
+			have, need, ErrCompatUnavailable, c.Reason)
+	}
+	return nil
+}
+
+// needsCompat reports whether the driver supports an older CUDA than cuda.
+func (a *Adapter) needsCompat(cuda string) bool {
+	_, have := a.cfg.Driver()
+	return have != "" && OlderCUDA(have, cuda)
+}
+
+// compatNote is how tender-install.json records forward compatibility.
+func compatNote(cuda string) string {
+	return cuda + " via forward-compat (driver " + compatDriver + " user space)"
 }
 
 // RequiredCUDA is the CUDA version the driver must support for vLLM version,
@@ -310,6 +385,11 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	modelDir, err := a.models.Ready(m.Model)
 	if err != nil {
 		return fmt.Errorf("vllm: %w", err)
+	}
+	if m.Tokenizer != "" {
+		if fi, err := os.Stat(filepath.Join(modelDir, m.Tokenizer)); err != nil || !fi.IsDir() {
+			return fmt.Errorf("vllm: %s has no tokenizer directory %s in its files", m.Model, m.Tokenizer)
+		}
 	}
 	dir, marker, err := pyrt.InstallDir(a.installRoot(), m.RuntimeVersion)
 	if err != nil {
@@ -346,11 +426,14 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	if marker.Accelerator == "cpu" {
 		env = append(env, "VLLM_CPU_KVCACHE_SPACE="+strconv.Itoa(a.cfg.CPUKVCacheGB))
 	}
+	if marker.Accelerator == "cuda" {
+		env = withLib(env, a.compatLib(builds[m.RuntimeVersion].cuda))
+	}
 	p := m.Pool
 	build := func(port int) (supervise.Spec, error) {
 		spec := supervise.Spec{
 			Path: filepath.Join(dir, "venv", "bin", "vllm"),
-			Args: serverArgs(modelDir, m.Model, port, m.Context, gpuUtil, m.ReasoningParser),
+			Args: serverArgs(modelDir, m, port, gpuUtil),
 			Env:  env,
 			Dir:  tmp,
 		}

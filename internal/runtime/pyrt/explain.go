@@ -14,6 +14,9 @@ var fatal = []string{
 	"CUDA driver version is insufficient for CUDA runtime version",
 	"does not recognize this architecture", // Transformers, on an unknown model_type
 	"are not supported for now",            // vLLM, on an unknown architecture
+	// vLLM, when the weights leave no room for the KV cache: only a placement
+	// with more memory fixes it.
+	"No available memory for the cache blocks",
 }
 
 var (

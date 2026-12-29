@@ -241,27 +241,3 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
-
-// vLLM's CUDA 13.2 wheels need a driver that supports CUDA 13.2: an older one
-// crashes mid-load on PTX-only kernels, so the placement is refused up front.
-// Minor versions compare as numbers, and an unknown driver is let through.
-func TestCheckModelDriverCUDA(t *testing.T) {
-	for _, c := range []struct {
-		cuda, accel string
-		ok          bool
-	}{
-		{"13.0", "", false}, {"12.8", "", false}, {"13.1", "", false},
-		{"13.2", "", true}, {"13.10", "", true}, {"14.0", "", true},
-		{"", "", true},        // nvidia-smi doesn't say; Install's checks decide
-		{"13.0", "cpu", true}, // the CPU build needs no driver
-	} {
-		a := New(Config{Accelerator: c.accel, Driver: func() (string, string) { return "580.196.07", c.cuda }})
-		err := a.CheckModel(contract.PlacedModel{Model: "qwen4", Runtime: contract.VLLM, RuntimeVersion: PinnedVersion})
-		if (err == nil) != c.ok {
-			t.Errorf("driver CUDA %q (%s): CheckModel = %v, want ok %v", c.cuda, c.accel, err, c.ok)
-		}
-		if err != nil && !strings.Contains(err.Error(), "driver 580.196.07 supports CUDA "+c.cuda+"; vLLM "+PinnedVersion) {
-			t.Errorf("driver CUDA %q: refusal %q doesn't name the driver, its CUDA and the vLLM version", c.cuda, err)
-		}
-	}
-}

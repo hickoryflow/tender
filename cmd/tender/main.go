@@ -684,9 +684,15 @@ func run(args []string) error {
 		StateFile:     cfg.StateFile,
 		TenderVersion: version,
 		Listen:        cfg.Listen,
-		Hardware:      func() contract.Hardware { return node.ReadHardware(cfg.ModelDir) },
-		DiskLimitMB:   cfg.DiskLimitGB * 1024,
-		Logger:        logger,
+		Hardware: func() contract.Hardware {
+			hw := node.ReadHardware(cfg.ModelDir)
+			if hw.Accelerator == "nvidia" {
+				hw.GPUCUDACompat, hw.GPUCUDACompatVersion = vllm.CompatStatus(cfg.RuntimesDir)
+			}
+			return hw
+		},
+		DiskLimitMB: cfg.DiskLimitGB * 1024,
+		Logger:      logger,
 	}
 	if exe, err := os.Executable(); err == nil {
 		if exe, err = filepath.EvalSymlinks(exe); err == nil {

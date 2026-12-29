@@ -219,7 +219,8 @@ func gpu(wsl bool) Check {
 // cuda compares the CUDA version the NVIDIA driver supports with what each
 // installed vLLM CUDA build was made for, and with what the newest pinned
 // vLLM needs. A driver older than a build runs its compiled kernels but
-// can't compile its PTX, so some models crash while loading.
+// can't compile its PTX, so Tender gives vLLM forward-compat libraries;
+// the check says whether they are in use, refused by the GPU or not tried.
 func cuda(runtimesDir string) Check {
 	const name = "CUDA"
 	driver, have := nvidia.Driver()
@@ -257,15 +258,17 @@ func cuda(runtimesDir string) Check {
 	if len(installed) > 0 {
 		found += "; installed: " + strings.Join(installed, ", ")
 	}
-	switch {
-	case len(short) > 0:
-		return warn(name, found+", so "+strings.Join(short, " and ")+" can't load every model, and Tender refuses vLLM models here",
-			fmt.Sprintf("Update the NVIDIA driver to one that supports CUDA %s or later, or use GGUF versions of models, which run on llama.cpp.", need))
-	case vllm.OlderCUDA(have, need):
-		return warn(name, fmt.Sprintf("%s; vLLM %s needs CUDA %s, so Tender refuses vLLM models here", found, vllm.PinnedVersion, need),
-			fmt.Sprintf("Update the NVIDIA driver to one that supports CUDA %s or later, or use GGUF versions of models, which run on llama.cpp.", need))
+	if len(short) == 0 && !vllm.OlderCUDA(have, need) {
+		return pass(name, found)
 	}
-	return pass(name, found)
+	fix := fmt.Sprintf("Update the NVIDIA driver to one that supports CUDA %s or later, or use GGUF versions of models, which run on llama.cpp.", need)
+	switch c, ok := vllm.ReadCompat(runtimesDir, need); {
+	case ok && c.Usable:
+		return pass(name, fmt.Sprintf("%s; vLLM runs with CUDA %s forward compatibility (driver %s user space, used only by vLLM)", found, c.CUDA, c.Driver))
+	case ok:
+		return warn(name, fmt.Sprintf("%s; vLLM needs CUDA %s, and this GPU refuses forward compatibility (%s), so Tender refuses vLLM models here", found, need, c.Reason), fix)
+	}
+	return pass(name, fmt.Sprintf("%s; vLLM needs CUDA %s, so Tender sets up forward compatibility for it on the next vLLM install", found, need))
 }
 
 // nvidiaPCI reports whether a display or 3D controller from NVIDIA (vendor

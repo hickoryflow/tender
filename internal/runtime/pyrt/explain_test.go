@@ -28,6 +28,7 @@ INFO:     Shutting down
 		{"model type", modelType, "Value error, The checkpoint you are trying to load has model type `qwen4_moe` but Transformers does not recognize this architecture.", true},
 		{"serving", serving, "last error: ValueError", false},
 		{"quiet", "INFO: started\n", "", false},
+		{"no KV cache", "(EngineCore pid=9) ERROR 12-29 05:40:00 [core.py:1811] ValueError: No available memory for the cache blocks. Try increasing `gpu_memory_utilization` when initializing the engine.\n", "ValueError: No available memory for the cache blocks.", true},
 	} {
 		why, fatal := Explain(c.out)
 		if fatal != c.fatal || !strings.HasPrefix(why, c.want) || len([]rune(why)) > 301 {

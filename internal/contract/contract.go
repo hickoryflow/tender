@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.15.0"
+const ContractVersion = "1.16.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -98,6 +98,10 @@ type Hardware struct {
 	GPUComputeCapability  string  `json:"gpu_compute_capability,omitempty"`
 	GPUDriverVersion      string  `json:"gpu_driver_version,omitempty"` // contract 1.15.0
 	GPUCUDAVersion        string  `json:"gpu_cuda_version,omitempty"`   // contract 1.15.0
+	// Contract 1.16.0: "usable" or "unavailable" once Tender has tried CUDA
+	// forward compatibility, and the CUDA version it gives when usable.
+	GPUCUDACompat        string `json:"gpu_cuda_compat,omitempty"`
+	GPUCUDACompatVersion string `json:"gpu_cuda_compat_version,omitempty"`
 }
 
 type RuntimeStatus struct {
@@ -167,6 +171,13 @@ type PlacedModel struct {
 	MemoryMB       int64            `json:"memory_mb"`
 	// ReasoningParser is vLLM's --reasoning-parser, for vllm models only.
 	ReasoningParser string `json:"reasoning_parser,omitempty"`
+	// TokenizerMode and Tokenizer are vLLM's --tokenizer-mode and, as a
+	// directory inside the model's files, --tokenizer (contract 1.16.0).
+	TokenizerMode string `json:"tokenizer_mode,omitempty"`
+	Tokenizer     string `json:"tokenizer,omitempty"`
+	// ToolCallParser is vLLM's --tool-call-parser, with
+	// --enable-auto-tool-choice (contract 1.16.0).
+	ToolCallParser string `json:"tool_call_parser,omitempty"`
 	// Pool is set when this node runs one rank of a model pooled across nodes.
 	Pool *Pool `json:"pool,omitempty"`
 	// Flare is set on flare models only.

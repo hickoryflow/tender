@@ -45,6 +45,9 @@ type Marker struct {
 	// CUDA is the CUDA toolkit of a CUDA build, such as "13.2", which the
 	// driver must support; empty for other builds.
 	CUDA string `json:"cuda,omitempty"`
+	// Compat says the build runs on an older driver through CUDA forward
+	// compatibility, such as "13.2 via forward-compat (driver 595.112.13 user space)".
+	Compat string `json:"compat,omitempty"`
 }
 
 const markerFile = "tender-install.json"
