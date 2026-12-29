@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.19.0"
+const ContractVersion = "1.20.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -100,8 +100,11 @@ type Hardware struct {
 	MemoryBandwidthGBPerS float64 `json:"memory_bandwidth_gb_per_s,omitempty"`
 	MemoryBandwidthSource string  `json:"memory_bandwidth_source,omitempty"`
 	GPUComputeCapability  string  `json:"gpu_compute_capability,omitempty"`
-	GPUDriverVersion      string  `json:"gpu_driver_version,omitempty"` // contract 1.15.0
-	GPUCUDAVersion        string  `json:"gpu_cuda_version,omitempty"`   // contract 1.15.0
+	// Contract 1.20.0: degrees Celsius, pointers so that 0 is a value.
+	GPUTemperatureC  *int   `json:"gpu_temperature_c,omitempty"`
+	CPUTemperatureC  *int   `json:"cpu_temperature_c,omitempty"`
+	GPUDriverVersion string `json:"gpu_driver_version,omitempty"` // contract 1.15.0
+	GPUCUDAVersion   string `json:"gpu_cuda_version,omitempty"`   // contract 1.15.0
 	// Contract 1.16.0: "usable" or "unavailable" once Tender has tried CUDA
 	// forward compatibility, and the CUDA version it gives when usable.
 	GPUCUDACompat        string `json:"gpu_cuda_compat,omitempty"`

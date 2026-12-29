@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/hickoryflow/tender/internal/config"
+	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/control"
 	"github.com/hickoryflow/tender/internal/identity"
 	"github.com/hickoryflow/tender/internal/node"
@@ -79,6 +80,9 @@ func Run(in Input) []Check {
 		cs = append(cs, cuda(in.Config.RuntimesDir))
 	}
 	cs = append(cs, memory(hw.MemoryTotalMB, hw.MemoryFreeMB), disk(in, hw.DiskFreeMB))
+	if t := temperatures(hw); t != "" {
+		cs = append(cs, pass("Temperature", t))
+	}
 	var win *windows
 	if wsl {
 		win = readWindows()
@@ -119,6 +123,18 @@ func Print(w io.Writer, cs []Check) (failed int) {
 		}
 	}
 	return failed
+}
+
+// temperatures describes the sensors the heartbeat reports, or "" when none.
+func temperatures(hw contract.Hardware) string {
+	var parts []string
+	if t := hw.CPUTemperatureC; t != nil {
+		parts = append(parts, fmt.Sprintf("CPU %d °C", *t))
+	}
+	if t := hw.GPUTemperatureC; t != nil {
+		parts = append(parts, fmt.Sprintf("GPU %d °C", *t))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func pass(name, found string) Check { return Check{Name: name, Found: found} }

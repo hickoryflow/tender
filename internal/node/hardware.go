@@ -2,8 +2,10 @@ package node
 
 import (
 	"bufio"
+	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	goruntime "runtime"
 	"strconv"
 	"strings"
@@ -29,12 +31,15 @@ func ReadHardware(modelDir string) contract.Hardware {
 	if goruntime.GOOS == "linux" {
 		hw.WSL = service.IsWSL()
 		hw.MemoryTotalMB, hw.MemoryFreeMB = linuxMemory()
+		if !hw.WSL {
+			hw.CPUTemperatureC = cpuTemperature("/sys")
+		}
 	} else {
 		hw.MemoryTotalMB, hw.MemoryFreeMB = darwinMemory()
 	}
 	if hw.Accelerator == "nvidia" {
 		hw.GPUMemoryTotalMB, hw.GPUMemoryFreeMB = NvidiaMemory()
-		hw.GPUUtilizationPercent = nvidiaUtilization()
+		hw.GPUUtilizationPercent, hw.GPUTemperatureC = nvidiaLoad()
 		hw.GPUName = nvidiaName()
 		hw.GPUComputeCapability = nvidia.ComputeCapability()
 		hw.GPUDriverVersion, hw.GPUCUDAVersion = nvidia.Driver()
@@ -143,28 +148,77 @@ func nvidiaName() string {
 	return name
 }
 
-// nvidiaUtilization averages utilization.gpu over the GPUs nvidia-smi lists,
+// nvidiaLoad returns utilization.gpu averaged over the GPUs nvidia-smi lists
+// and the hottest temperature.gpu (contract 1.20.0), each nil when no GPU
+// reports it. The rest of this comment is about utilization:
+// it averages utilization.gpu over the GPUs nvidia-smi lists,
 // or returns nil when nvidia-smi is missing or reports none.
-func nvidiaUtilization() *int {
+func nvidiaLoad() (util, temp *int) {
 	smi := nvidia.SMI()
 	if smi == "" {
-		return nil
+		return nil, nil
 	}
-	out, err := exec.Command(smi, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits").Output()
+	out, err := exec.Command(smi, "--query-gpu=utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits").Output()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	sum, n := 0, 0
 	for _, line := range strings.Split(string(out), "\n") {
-		if v, err := strconv.Atoi(strings.TrimSpace(line)); err == nil && v >= 0 && v <= 100 {
+		u, t, _ := strings.Cut(line, ",")
+		if v, err := strconv.Atoi(strings.TrimSpace(u)); err == nil && v >= 0 && v <= 100 {
 			sum, n = sum+v, n+1
 		}
+		// "[N/A]" or "[Not Supported]" fails Atoi and is skipped.
+		if v, err := strconv.Atoi(strings.TrimSpace(t)); err == nil && v >= -50 && v <= 150 && (temp == nil || v > *temp) {
+			temp = &v
+		}
 	}
-	if n == 0 {
-		return nil
+	if n > 0 {
+		avg := sum / n
+		util = &avg
 	}
-	avg := sum / n
-	return &avg
+	return util, temp
+}
+
+// cpuTemperature is the hottest CPU or SoC sensor under sys (/sys), in whole
+// degrees Celsius, for contract 1.20.0: the highest hwmon temp*_input of a
+// coretemp, k10temp, zenpower or acpitz chip, else the highest thermal zone,
+// such as a DGX Spark's SoC zones. Both are millidegrees and readable without
+// root. nil when no sensor gives a plausible value.
+func cpuTemperature(sys string) *int {
+	hottest := func(paths []string) *int {
+		var best *int
+		for _, p := range paths {
+			b, err := os.ReadFile(p)
+			if err != nil {
+				continue
+			}
+			milli, err := strconv.Atoi(strings.TrimSpace(string(b)))
+			if err != nil {
+				continue
+			}
+			c := int(math.Round(float64(milli) / 1000))
+			if c >= -50 && c <= 150 && (best == nil || c > *best) {
+				best = &c
+			}
+		}
+		return best
+	}
+	var inputs []string
+	chips, _ := filepath.Glob(filepath.Join(sys, "class", "hwmon", "hwmon*"))
+	for _, chip := range chips {
+		name, _ := os.ReadFile(filepath.Join(chip, "name"))
+		switch strings.TrimSpace(string(name)) {
+		case "coretemp", "k10temp", "zenpower", "acpitz":
+			m, _ := filepath.Glob(filepath.Join(chip, "temp*_input"))
+			inputs = append(inputs, m...)
+		}
+	}
+	if t := hottest(inputs); t != nil {
+		return t
+	}
+	zones, _ := filepath.Glob(filepath.Join(sys, "class", "thermal", "thermal_zone*", "temp"))
+	return hottest(zones)
 }
 
 // linuxMemory reads MemTotal and MemAvailable from /proc/meminfo.

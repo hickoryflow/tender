@@ -30,6 +30,8 @@ Run `sudo tender doctor`. It checks the computer and Tender one thing at a time 
 
 On a computer with an NVIDIA graphics card, the **CUDA** line says whether its driver is new enough for vLLM. When the driver is a little old, Tender fetches NVIDIA's add-on that lets vLLM run anyway, and the line says so. If it warns, this graphics card doesn't accept that add-on, so models that run on vLLM can't load here until you update the graphics card driver; models in GGUF format still work.
 
+On Linux, the **Temperature** line shows how hot the processor and the NVIDIA graphics card are right now. Roundhouse graphs the same numbers. Macs don't show one, and on Windows (WSL) only the graphics card shows.
+
 Under each warn or FAIL line is a **Fix:** line that says what to do. Tender never installs graphics card drivers for you, so some fixes are steps you take yourself. When you're done, run `sudo tender doctor` again to check.
 
 `tender join` runs the same checks before it connects. If one fails, it stops and your join code stays unused, so you can fix the problem and paste the same line again.
