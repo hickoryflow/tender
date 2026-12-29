@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -215,15 +216,20 @@ func TestFetchPiecesResumeOnlyMissingBytes(t *testing.T) {
 	var mu sync.Mutex
 	var ranges []string
 	var sent int64
-	broke, try := false, 1
+	broke, try := false, "1"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A request the first try canceled can still arrive during the second,
+		// so each try's requests carry its number and only the current try counts.
+		this := r.Header.Get("X-Try")
 		mu.Lock()
-		ranges = append(ranges, r.Header.Get("Range"))
-		breakThis := r.Header.Get("Range") == "bytes=150000-224999" && !broke
+		if this == try {
+			ranges = append(ranges, r.Header.Get("Range"))
+		}
+		breakThis := this == "1" && r.Header.Get("Range") == "bytes=150000-224999" && !broke
 		broke = broke || breakThis
 		mu.Unlock()
 		cw := &cutWriter{ResponseWriter: w, mu: &mu, left: -1, count: func(n int) {
-			if try == 2 { // a canceled first-try handler may still be writing
+			if this == "2" {
 				sent += int64(n)
 			}
 		}}
@@ -235,20 +241,22 @@ func TestFetchPiecesResumeOnlyMissingBytes(t *testing.T) {
 	defer srv.Close()
 	dest := filepath.Join(t.TempDir(), "m.gguf")
 
-	if err := Fetch(context.Background(), nil, srv.URL, dest, sum, nil); err == nil {
+	client := func(n string) *http.Client { return &http.Client{Transport: tryTransport(n)} }
+	if err := Fetch(context.Background(), client("1"), srv.URL, dest, sum, nil); err == nil {
 		t.Fatal("first Fetch succeeded though a piece broke off")
 	}
 	mu.Lock()
 	first := ranges
 	mu.Unlock()
 	want := map[string]bool{"bytes=0-": true, "bytes=75000-149999": true, "bytes=150000-224999": true, "bytes=225000-299999": true}
-	if len(first) != 4 {
-		t.Fatalf("first Fetch sent ranges %q, want the 4 pieces", first)
-	}
+	// The broken piece cancels the others, so some may never be sent.
 	for _, r := range first {
 		if !want[r] {
-			t.Fatalf("first Fetch sent ranges %q, want the 4 pieces", first)
+			t.Fatalf("first Fetch sent ranges %q, want only the 4 pieces", first)
 		}
+	}
+	if !slices.Contains(first, "bytes=0-") || !slices.Contains(first, "bytes=150000-224999") {
+		t.Fatalf("first Fetch sent ranges %q, want the first and the broken piece among them", first)
 	}
 	ps, err := readPieces(dest + ".part.pieces")
 	if err != nil {
@@ -263,10 +271,10 @@ func TestFetchPiecesResumeOnlyMissingBytes(t *testing.T) {
 	}
 
 	mu.Lock()
-	ranges, try = nil, 2
+	ranges, try = nil, "2"
 	mu.Unlock()
 	var lastDone int64
-	if err := Fetch(context.Background(), nil, srv.URL, dest, sum, func(done, total int64) { lastDone = done }); err != nil {
+	if err := Fetch(context.Background(), client("2"), srv.URL, dest, sum, func(done, total int64) { lastDone = done }); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
@@ -282,6 +290,15 @@ func TestFetchPiecesResumeOnlyMissingBytes(t *testing.T) {
 			t.Fatalf("%s left behind", p)
 		}
 	}
+}
+
+// tryTransport sets X-Try on each request to the try it belongs to.
+type tryTransport string
+
+func (n tryTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("X-Try", string(n))
+	return http.DefaultTransport.RoundTrip(r)
 }
 
 // cutWriter passes the number of body bytes it sends to count, under mu, and,
