@@ -144,7 +144,7 @@ func TestFitPool(t *testing.T) {
 	// A vLLM worker splits tensors too, and downloads the whole 140000 MB
 	// model while holding only its 70000 MB share in memory.
 	v := worker(func(p *contract.Pool) { p.Split, p.TensorSplit = "tensor", nil })
-	v.Runtime = contract.VLLM
+	v.Runtime, v.RuntimeVersion = contract.VLLM, vllm.PinnedVersion
 	for disk, fits := range map[int64]bool{140000: true, 139999: false} {
 		res = Resources{MemTotalMB: 1 << 20, MemFreeMB: 77000, DiskFreeMB: disk}
 		if reason, _ := l.fit(context.Background(), []contract.PlacedModel{v}, nil, nil, 0); (reason == "") != fits {
@@ -222,19 +222,29 @@ func TestPoolWorkerLifecycle(t *testing.T) {
 	}
 }
 
-// A reasoning parser vLLM lacks would stop vllm serve from starting, so the
-// placement is rejected before anything changes.
+// A reasoning parser the placed vLLM version lacks, or a vLLM version Tender
+// doesn't install, would stop vllm serve from starting, so the placement is
+// rejected before anything changes.
 func TestReasoningParserChecked(t *testing.T) {
 	l := New(Config{
 		Adapters:  []runtime.Adapter{vllm.New(vllm.Config{})},
 		Resources: func() Resources { return Resources{MemTotalMB: 1 << 20, MemFreeMB: 1 << 20, DiskFreeMB: 1 << 20} },
 		State:     &state.State{},
 	})
-	for parser, fits := range map[string]bool{"": true, "qwen3": true, "deepseek_r1": true, "qwen": false, "none": false} {
-		m := contract.PlacedModel{Model: "q", Runtime: contract.VLLM, MemoryMB: 1000, ReasoningParser: parser}
+	for _, c := range []struct {
+		version, parser string
+		fits            bool
+	}{
+		{"0.35.0", "", true}, {"0.35.0", "qwen3", true}, {"0.35.0", "deepseek_r1", true},
+		{"0.35.0", "qwen", false}, {"0.35.0", "none", false},
+		// Qwen4's parser came with vLLM 0.36.0.
+		{"0.35.0", "qwen4", false}, {"0.36.0", "qwen4", true}, {"0.36.0", "qwen3", true},
+		{"0.34.0", "", false},
+	} {
+		m := contract.PlacedModel{Model: "q", Runtime: contract.VLLM, RuntimeVersion: c.version, MemoryMB: 1000, ReasoningParser: c.parser}
 		reason, about := l.fit(context.Background(), []contract.PlacedModel{m}, nil, nil, 0)
-		if (reason == "") != fits || (!fits && (about != "q" || !strings.Contains(reason, parser))) {
-			t.Errorf("parser %q: reason %q about %q, want fits = %v", parser, reason, about, fits)
+		if (reason == "") != c.fits || (!c.fits && (about != "q" || !strings.Contains(reason, c.parser) || !strings.Contains(reason, c.version))) {
+			t.Errorf("vLLM %s, parser %q: reason %q about %q, want fits = %v", c.version, c.parser, reason, about, c.fits)
 		}
 	}
 	a := contract.PlacedModel{Model: "q", Runtime: contract.VLLM, ReasoningParser: "qwen3"}

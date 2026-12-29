@@ -7,6 +7,7 @@ package vllm
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,8 +26,21 @@ import (
 	"github.com/hickoryflow/tender/internal/runtime/supervise"
 )
 
-// PinnedVersion is the vLLM release this Tender release installs.
-const PinnedVersion = "0.35.0"
+// PinnedVersion is the newest vLLM release this Tender release installs.
+// 0.36.0 adds Qwen4 MoE (qwen4_moe) models.
+const PinnedVersion = "0.36.0"
+
+// builds are the vLLM releases this Tender installs, by version: Roundhouse
+// names one in runtime_version, so a node keeps running the older one until
+// Roundhouse moves its models to the newer. cpuTag is the Python tag of the
+// CPU wheel on vLLM's GitHub release.
+var builds = map[string]struct {
+	cpuTag  string
+	parsers []string
+}{
+	"0.35.0":      {"cp38", reasoningParsers035},
+	PinnedVersion: {"cp311", append(slices.Clone(reasoningParsers035), "ergo", "qwen4")},
+}
 
 // Config says where the adapter keeps its files.
 type Config struct {
@@ -118,8 +132,9 @@ func (a *Adapter) Install(ctx context.Context, version string, sources []contrac
 	if runtime.GOOS != "linux" {
 		return fmt.Errorf("vllm: needs Linux or WSL, not %s", runtime.GOOS)
 	}
-	if version != PinnedVersion {
-		return fmt.Errorf("vllm: no pinned build of %q (this Tender pins %s)", version, PinnedVersion)
+	b, ok := builds[version]
+	if !ok {
+		return fmt.Errorf("vllm: no pinned build of %q (this Tender pins %s)", version, strings.Join(slices.Sorted(maps.Keys(builds)), " and "))
 	}
 	if len(sources) > 0 {
 		return fmt.Errorf("vllm: installing from runtime_source is not supported; vLLM installs from PyPI")
@@ -139,7 +154,7 @@ func (a *Adapter) Install(ctx context.Context, version string, sources []contrac
 	case "cpu":
 		arch := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
 		pip = []string{
-			"https://github.com/vllm-project/vllm/releases/download/v" + version + "/vllm-" + version + "+cpu-cp38-abi3-manylinux_2_39_" + arch + ".whl",
+			"https://github.com/vllm-project/vllm/releases/download/v" + version + "/vllm-" + version + "+cpu-" + b.cpuTag + "-abi3-manylinux_2_39_" + arch + ".whl",
 			"--extra-index-url", "https://download.pytorch.org/whl/cpu", "--index-strategy", "unsafe-best-match",
 		}
 	default:
@@ -181,7 +196,7 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 
 // serverArgs is the `vllm serve` command line. It keeps prompts out of logs
 // and off disk: --disable-log-requests and --disable-uvicorn-access-log turn
-// request logging off (vLLM 0.35.0 defines only --enable-log-requests, and
+// request logging off (vLLM 0.35.0 and 0.36.0 define only --enable-log-requests, and
 // its parser adds the --disable- form of every --enable- flag), and
 // --enable-log-outputs, --kv-offloading-size and --kv-transfer-config, which
 // log outputs or move KV data out of memory, are never passed.
@@ -206,10 +221,10 @@ func serverArgs(modelDir, model string, port, ctxSize int, gpuUtil, reasoningPar
 	return args
 }
 
-// reasoningParsers are the reasoning parser names vLLM 0.35.0 registers, from
-// _REASONING_PARSERS_TO_REGISTER in vllm/reasoning/__init__.py. Update them
-// with PinnedVersion.
-var reasoningParsers = strings.Fields(`beam cohere_command3 cohere_command4
+// reasoningParsers035 are the reasoning parser names vLLM 0.35.0 registers,
+// from _REASONING_PARSERS_TO_REGISTER in vllm/reasoning/__init__.py. builds
+// holds each version's list.
+var reasoningParsers035 = strings.Fields(`beam cohere_command3 cohere_command4
 	deepseek_r1 deepseek_v3 deepseek_v4 deepseek_v41 ernie45 gemma4 glm45 glm47
 	granite granite_thinking_parser hf holo2 hunyuan_a13b hy_v3 hy_v4 inkling
 	k2_horizon kimi_k2 kimi_k3 ling3 mimo minicpmv minimax_m2
@@ -217,11 +232,16 @@ var reasoningParsers = strings.Fields(`beam cohere_command3 cohere_command4
 	nemotron_v3 olmo3 openai_gptoss plamo3 poolside_v1 qwen3 ripple seed_oss
 	step3 step3p5 step5 zaya`)
 
-// CheckModel refuses a model vLLM would fail to start: one whose reasoning
-// parser vLLM does not register. The placement loop rejects the placement.
+// CheckModel refuses a model vLLM would fail to start: one on a vLLM version
+// this Tender doesn't install, or whose reasoning parser that version does
+// not register. The placement loop rejects the placement.
 func (a *Adapter) CheckModel(m contract.PlacedModel) error {
-	if m.ReasoningParser != "" && !slices.Contains(reasoningParsers, m.ReasoningParser) {
-		return fmt.Errorf("model %s asks for reasoning parser %q, which vLLM %s does not have", m.Model, m.ReasoningParser, PinnedVersion)
+	b, ok := builds[m.RuntimeVersion]
+	if !ok {
+		return fmt.Errorf("model %s needs vLLM %s, which this Tender does not install (it pins %s); update Tender", m.Model, m.RuntimeVersion, strings.Join(slices.Sorted(maps.Keys(builds)), " and "))
+	}
+	if m.ReasoningParser != "" && !slices.Contains(b.parsers, m.ReasoningParser) {
+		return fmt.Errorf("model %s asks for reasoning parser %q, which vLLM %s does not have", m.Model, m.ReasoningParser, m.RuntimeVersion)
 	}
 	return nil
 }
