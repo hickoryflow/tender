@@ -29,6 +29,9 @@ const DefaultListen = ":8740"
 // DefaultDiskLimitGB caps the space downloaded models may use.
 const DefaultDiskLimitGB = 100
 
+// DefaultDownloadStreams is how many parallel requests download a large file.
+const DefaultDownloadStreams = 4
+
 type Config struct {
 	// RoundhouseURL is the base URL of Roundhouse. Empty until the node joins.
 	RoundhouseURL string `json:"roundhouse_url"`
@@ -39,6 +42,9 @@ type Config struct {
 	ModelDir string `json:"model_dir"`
 	// DiskLimitGB caps the total size of files in ModelDir.
 	DiskLimitGB int64 `json:"disk_limit_gb"`
+	// DownloadStreams is how many parallel Range requests download a large
+	// file; 1 downloads with one request (see internal/download).
+	DownloadStreams int `json:"download_streams"`
 	// RuntimesDir holds one directory per installed runtime version.
 	RuntimesDir string `json:"runtimes_dir"`
 	// StateFile is the path of the local state file (see internal/state).
@@ -71,11 +77,12 @@ func DefaultPath() string {
 func Default(goos string) Config {
 	dir := DataDir(goos)
 	return Config{
-		Listen:      DefaultListen,
-		ModelDir:    filepath.Join(dir, "models"),
-		DiskLimitGB: DefaultDiskLimitGB,
-		RuntimesDir: filepath.Join(dir, "runtimes"),
-		StateFile:   filepath.Join(dir, "state.json"),
+		Listen:          DefaultListen,
+		ModelDir:        filepath.Join(dir, "models"),
+		DiskLimitGB:     DefaultDiskLimitGB,
+		DownloadStreams: DefaultDownloadStreams,
+		RuntimesDir:     filepath.Join(dir, "runtimes"),
+		StateFile:       filepath.Join(dir, "state.json"),
 	}
 }
 
@@ -151,6 +158,9 @@ func (c Config) Validate() error {
 	}
 	if c.DiskLimitGB <= 0 {
 		return fmt.Errorf("disk_limit_gb must be positive, got %d", c.DiskLimitGB)
+	}
+	if c.DownloadStreams < 1 || c.DownloadStreams > 16 {
+		return fmt.Errorf("download_streams must be from 1 to 16, got %d", c.DownloadStreams)
 	}
 	return nil
 }

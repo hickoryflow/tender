@@ -110,6 +110,7 @@ flare is NVIDIA Hyperflare, pinned to 0.8.0 in `internal/runtime/flare`. It serv
 
 - Downloads come from Roundhouse's model cache, through the signed link in the placement.
 - Tender checks free disk space first, resumes interrupted downloads and verifies a checksum before loading.
+- **Parallel pieces.** The first request always asks for `Range: bytes=<offset>-`. When the server answers 206 with the file's size and at least 128 MB is missing, the missing part is cut into up to `download_streams` pieces (default 4, each at least 64 MB). That first response fetches the first piece and one `Range` request each fetches the others, writing to their offsets in the `.part` file. `<file>.part.pieces` records each piece's start, end and progress, saved every 2 seconds after syncing the part file, and when the download stops, so the next attempt asks only for what is missing. The SHA-256 is then read over the whole file. A small file, or a server that answers 200 and ignores Range, downloads with one request as before, hashing as it goes.
 
 ## Placement loop
 

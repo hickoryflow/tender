@@ -26,6 +26,7 @@ The service uses systemd on Linux and WSL and launchd on macOS, restarts on fail
 | `listen` | `:8740` | The proxy's address. Use the Tailscale address, such as `100.64.0.5:8740`, to accept requests only over Tailscale |
 | `model_dir` | `<data>/models` | Where downloaded models are kept |
 | `disk_limit_gb` | `100` | The most space models may use. Tender rejects a placement that would go over it |
+| `download_streams` | `4` | How many parallel requests download a large file, from 1 to 16. One HTTPS stream from the cache reaches about 380 MB/s and 4 fill 10 GbE; use 1 for a cache that can't take more |
 | `runtimes_dir` | `<data>/runtimes` | Where Tender installs runtimes, one directory per version |
 | `state_file` | `<data>/state.json` | The node's ID, the proxy URL it enrolled with, the last placement and the model inventory |
 

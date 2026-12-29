@@ -96,6 +96,8 @@ func TestFetchResumesPartialFile(t *testing.T) {
 }
 
 func TestFetchRestartsWhenServerIgnoresRange(t *testing.T) {
+	defer func(m int64) { minPiece = m }(minPiece)
+	minPiece = 50_000 // large enough for pieces, but the server can't serve them
 	data, sum := testFile()
 	srv := newServer(t, data, true)
 	dest := filepath.Join(t.TempDir(), "m.gguf")
@@ -106,8 +108,8 @@ func TestFetchRestartsWhenServerIgnoresRange(t *testing.T) {
 	if err := Fetch(context.Background(), nil, srv.URL, dest, sum, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
-		t.Fatal("dest differs from the source")
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) || len(srv.ranges) != 1 {
+		t.Fatalf("dest correct: %v after %d requests, want 1", bytes.Equal(got, data), len(srv.ranges))
 	}
 }
 
@@ -201,4 +203,111 @@ func (refererTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Header.Set("Referer", r.URL.String())
 	}
 	return http.DefaultTransport.RoundTrip(r)
+}
+
+// A large file comes in Streams pieces, the first from the request that found
+// the server serves ranges. When one piece breaks off, the record keeps every
+// piece's progress and the next call fetches only the missing bytes.
+func TestFetchPiecesResumeOnlyMissingBytes(t *testing.T) {
+	defer func(m int64) { minPiece = m }(minPiece)
+	minPiece = 50_000 // 300000 bytes in 4 pieces of 75000
+	data, sum := testFile()
+	var mu sync.Mutex
+	var ranges []string
+	var sent int64
+	broke, try := false, 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ranges = append(ranges, r.Header.Get("Range"))
+		breakThis := r.Header.Get("Range") == "bytes=150000-224999" && !broke
+		broke = broke || breakThis
+		mu.Unlock()
+		cw := &cutWriter{ResponseWriter: w, mu: &mu, left: -1, count: func(n int) {
+			if try == 2 { // a canceled first-try handler may still be writing
+				sent += int64(n)
+			}
+		}}
+		if breakThis {
+			cw.left = 10_000
+		}
+		http.ServeContent(cw, r, "m", time.Time{}, bytes.NewReader(data))
+	}))
+	defer srv.Close()
+	dest := filepath.Join(t.TempDir(), "m.gguf")
+
+	if err := Fetch(context.Background(), nil, srv.URL, dest, sum, nil); err == nil {
+		t.Fatal("first Fetch succeeded though a piece broke off")
+	}
+	mu.Lock()
+	first := ranges
+	mu.Unlock()
+	want := map[string]bool{"bytes=0-": true, "bytes=75000-149999": true, "bytes=150000-224999": true, "bytes=225000-299999": true}
+	if len(first) != 4 {
+		t.Fatalf("first Fetch sent ranges %q, want the 4 pieces", first)
+	}
+	for _, r := range first {
+		if !want[r] {
+			t.Fatalf("first Fetch sent ranges %q, want the 4 pieces", first)
+		}
+	}
+	ps, err := readPieces(dest + ".part.pieces")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var missing int64
+	for _, p := range ps.Pieces {
+		missing += p.End - p.Pos
+	}
+	if p := ps.Pieces[2]; p.Pos < 160_000 || missing >= int64(len(data)) {
+		t.Fatalf("record %+v keeps too little of the first try", ps.Pieces)
+	}
+
+	mu.Lock()
+	ranges, try = nil, 2
+	mu.Unlock()
+	var lastDone int64
+	if err := Fetch(context.Background(), nil, srv.URL, dest, sum, func(done, total int64) { lastDone = done }); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
+		t.Fatal("dest differs from the source")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if sent != missing || lastDone != int64(len(data)) {
+		t.Fatalf("resume sent %d bytes for %d missing (ranges %q), progress ended at %d", sent, missing, ranges, lastDone)
+	}
+	for _, p := range []string{dest + ".part", dest + ".part.pieces"} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s left behind", p)
+		}
+	}
+}
+
+// cutWriter passes the number of body bytes it sends to count, under mu, and,
+// when left is not negative, breaks the connection after that many.
+type cutWriter struct {
+	http.ResponseWriter
+	mu    *sync.Mutex
+	count func(n int)
+	left  int
+}
+
+func (w *cutWriter) Write(p []byte) (int, error) {
+	if w.left >= 0 && len(p) > w.left {
+		p = p[:w.left]
+		w.ResponseWriter.Write(p)
+		w.ResponseWriter.(http.Flusher).Flush()
+		w.mu.Lock()
+		w.count(len(p))
+		w.mu.Unlock()
+		panic(http.ErrAbortHandler)
+	}
+	if w.left >= 0 {
+		w.left -= len(p)
+	}
+	w.mu.Lock()
+	w.count(len(p))
+	w.mu.Unlock()
+	return w.ResponseWriter.Write(p)
 }

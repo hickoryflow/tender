@@ -29,6 +29,7 @@ import (
 	"github.com/hickoryflow/tender/internal/contract"
 	"github.com/hickoryflow/tender/internal/control"
 	"github.com/hickoryflow/tender/internal/doctor"
+	"github.com/hickoryflow/tender/internal/download"
 	"github.com/hickoryflow/tender/internal/identity"
 	"github.com/hickoryflow/tender/internal/node"
 	"github.com/hickoryflow/tender/internal/nvidia"
@@ -639,6 +640,7 @@ func run(args []string) error {
 	if st.NodeID == "" || cfg.RoundhouseURL == "" {
 		return errors.New("this node has not joined; run tender join first")
 	}
+	download.Streams = cfg.DownloadStreams
 	key, err := st.RoundhouseKey()
 	if err != nil {
 		return err
