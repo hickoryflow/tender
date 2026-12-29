@@ -30,6 +30,8 @@ flowchart LR
 
 The control loop loads and unloads models in the runtime. The proxy passes each signed prompt through to the runtime and streams the reply back.
 
+**Fleet stats** (contract 1.17.0). The heartbeat's `cpu_percent` is whole-machine CPU use: on Linux and WSL, the change in `/proc/stat`'s first line since the previous heartbeat (so the first heartbeat leaves it out); on macOS, the second sample of `top -l 2 -n 0 -s 1`, since Tender builds without cgo. `disk_total_mb` is the size of the filesystem holding the model directory. Each loaded model's `generated_tokens_total` comes from the proxy: a streamed reply adds one per content, reasoning or tool-call delta chunk as it passes, then the difference to the runtime's final count (usage or llama.cpp's `predicted_n`) only when that is higher, so the counter never goes down within a load. A whole reply adds its `usage.completion_tokens`. The count lives on the placement loop's entry for the model, so it starts from 0 when the model loads again or Tender restarts, and survives a runtime crash and restart.
+
 ## Runtime adapters
 
 Each runtime sits behind one Go interface, so the placement loop never knows which runtime it is driving.

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -34,6 +35,15 @@ type fixture struct {
 	server  *httptest.Server
 	logs    *syncBuffer
 	runtime *httptest.Server
+
+	genMu sync.Mutex
+	gen   map[string]int // what Config.Generated received, per model
+}
+
+func (f *fixture) generated(model string) int {
+	f.genMu.Lock()
+	defer f.genMu.Unlock()
+	return f.gen[model]
 }
 
 type syncBuffer struct {
@@ -64,7 +74,8 @@ func newFixture(t *testing.T, handler http.HandlerFunc) *fixture {
 	rt := httptest.NewServer(handler)
 	t.Cleanup(rt.Close)
 	logs := &syncBuffer{}
-	p := New(Config{
+	f := &fixture{t: t, pub: pub, priv: priv, logs: logs, runtime: rt, gen: map[string]int{}}
+	f.proxy = New(Config{
 		NodeID:        nodeID,
 		RoundhouseKey: pub,
 		Lookup: func(model string) (string, contract.RuntimeName, bool) {
@@ -76,11 +87,16 @@ func newFixture(t *testing.T, handler http.HandlerFunc) *fixture {
 			}
 			return rt.URL, contract.LlamaCpp, true
 		},
+		Generated: func(model string, n int) {
+			f.genMu.Lock()
+			defer f.genMu.Unlock()
+			f.gen[model] += n
+		},
 		Logger: slog.New(slog.NewTextHandler(logs, nil)),
 	})
-	srv := httptest.NewServer(p)
-	t.Cleanup(srv.Close)
-	return &fixture{t: t, pub: pub, priv: priv, proxy: p, server: srv, logs: logs, runtime: rt}
+	f.server = httptest.NewServer(f.proxy)
+	t.Cleanup(f.server.Close)
+	return f
 }
 
 func signJWT(priv ed25519.PrivateKey, alg string, claims any) string {
@@ -557,5 +573,42 @@ func TestStreamTimings(t *testing.T) {
 	check("llama.cpp", events, []string{role, think, text, llama, "timings", "data: [DONE]"})
 	if tm.Source != "runtime" || *tm.PromptTokens != 5 || tm.PromptMS != 12.3 || *tm.CompletionTokens != 3 || tm.CompletionMS != 45.6 || tm.TTFTMS < 30 {
 		t.Errorf("llama.cpp timings = %+v", tm)
+	}
+}
+
+// generated_tokens_total must never go down within a load: each streamed
+// delta counts as it passes, and the runtime's final count only adds to that.
+// A whole reply counts its usage.
+func TestGeneratedTokens(t *testing.T) {
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		if !body.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":4,"completion_tokens":5}}`)
+			return
+		}
+		predicted := map[string]int{"higher": 7, "lower": 1}[body.Model]
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"a\"}}]}\n\n")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{}}],\"timings\":{\"prompt_n\":1,\"predicted_n\":%d}}\n\ndata: [DONE]\n\n", predicted)
+	})
+	for model, body := range map[string]string{
+		"higher": `{"model":"higher","stream":true}`,
+		"lower":  `{"model":"lower","stream":true}`,
+		"whole":  `{"model":"whole"}`,
+	} {
+		if resp, _ := f.do(PathChatCompletions, f.token(validClaims(model)), body); resp.StatusCode != 200 {
+			t.Fatalf("%s: status %d", model, resp.StatusCode)
+		}
+	}
+	for model, want := range map[string]int{"higher": 7, "lower": 2, "whole": 5} {
+		if got := f.generated(model); got != want {
+			t.Errorf("%s: generated %d, want %d", model, got, want)
+		}
 	}
 }

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.16.0
+  version: 1.17.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -219,6 +219,8 @@ components:
             memory_free_mb: {type: integer, minimum: 0}
             arch: {type: string, enum: [amd64, arm64], description: "CPU architecture, as Go's GOARCH. Nodes on contract 1.4.0 and later always send it; older nodes leave it out"}
             disk_free_mb: {type: integer, minimum: 0}
+            disk_total_mb: {type: integer, minimum: 0, description: "Contract 1.17.0 and later: the total size of the filesystem holding the model directory, the one disk_free_mb measures. Absent when Tender can't read it"}
+            cpu_percent: {type: integer, minimum: 0, maximum: 100, description: "Contract 1.17.0 and later: whole-machine CPU busy percent, all cores together, over the interval since the previous heartbeat (Linux, from /proc/stat), or over a short sample where Tender can't measure the interval (macOS). Under WSL, the WSL VM's. Absent when Tender can't measure it"}
             gpu_utilization_percent: {type: integer, minimum: 0, maximum: 100, description: "NVIDIA GPU busy percent, averaged over all GPUs, from any process on the machine. Only on NVIDIA nodes"}
             gpu_memory_total_mb: {type: integer, minimum: 0, description: "NVIDIA GPU memory summed over all GPUs. Only on nodes with dedicated NVIDIA GPU memory; unified-memory nodes (Apple silicon, DGX Spark) leave it out and memory_total_mb applies. A model that fits the sum may still not fit one GPU, so the node's own fit check can reject it"}
             gpu_memory_free_mb: {type: integer, minimum: 0, description: "Free NVIDIA GPU memory summed over all GPUs; for information only, since it moves with load"}
@@ -293,6 +295,7 @@ components:
               runtime: {$ref: '#/components/schemas/RuntimeName'}
               context: {type: integer, minimum: 0}
               tokens_per_second: {type: number, minimum: 0}
+              generated_tokens_total: {type: integer, minimum: 0, description: "Contract 1.17.0 and later: completion tokens this model has generated since it loaded, counted as streamed tokens pass and corrected upward by the final usage, so it never goes down while the model stays loaded. It starts again from 0 when the model or Tender restarts. Only the head of a pooled model sends it. Roundhouse takes the rate from the change between heartbeats and reads a decrease as a restart"}
               state: {type: string, enum: [loading, ready, draining, failed]}
         queue_depth: {type: integer, minimum: 0}
         placement_version: {type: integer, minimum: 0, description: The placement version the node has applied}

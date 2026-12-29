@@ -93,6 +93,11 @@ type Config struct {
 	// before it is forwarded, such as mlx.Adapter.RewriteRequest, which
 	// removes fields that make mlx_lm load other files.
 	Rewrite func(model string, body map[string]json.RawMessage)
+	// Generated, when set, receives completion tokens as chat replies pass
+	// through, for the heartbeat's generated_tokens_total (contract 1.17.0).
+	// A stream adds one per delta chunk as it arrives, then the rest of the
+	// runtime's final count, if that is higher; a whole reply adds its usage.
+	Generated func(model string, tokens int)
 }
 
 // Proxy is an http.Handler for the inference endpoints.
@@ -113,6 +118,7 @@ type targetKey struct{}
 // forward is what ModifyResponse needs to know about one request.
 type forward struct {
 	path       string
+	model      string
 	stream     bool
 	stripUsage bool // the proxy added stream_options.include_usage
 	at         time.Time
@@ -162,9 +168,13 @@ func New(cfg Config) *Proxy {
 			case f.path == PathEmbeddings:
 				resp.Header.Set("X-Tender-Duration-Ms", strconv.FormatFloat(float64(time.Since(f.at))/1e6, 'f', 1, 64))
 			case f.stream && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream"):
-				resp.Body = newTimingsReader(resp.Body, f.at, time.Now, f.stripUsage)
+				r := newTimingsReader(resp.Body, f.at, time.Now, f.stripUsage)
+				r.generated = p.generated(f.model)
+				resp.Body = r
 				resp.Header.Del("Content-Length")
 				resp.ContentLength = -1
+			case f.path == PathChatCompletions && !f.stream && cfg.Generated != nil:
+				resp.Body = &usageReader{body: resp.Body, generated: p.generated(f.model)}
 			}
 			return nil
 		},
@@ -180,6 +190,14 @@ func New(cfg Config) *Proxy {
 		},
 	}
 	return p
+}
+
+// generated returns the Generated callback for model, or nil.
+func (p *Proxy) generated(model string) func(int) {
+	if p.cfg.Generated == nil {
+		return nil
+	}
+	return func(n int) { p.cfg.Generated(model, n) }
 }
 
 // QueueDepth is the number of requests admitted and not yet finished, across
@@ -353,7 +371,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The timings need token counts, which vLLM and mlx_lm send only when
 	// asked. llama-server puts its own timings on that same chunk, so its
 	// requests are left as they are.
-	fw := &forward{path: r.URL.Path, stream: r.URL.Path == PathChatCompletions && head.Stream}
+	fw := &forward{path: r.URL.Path, model: claims.Model, stream: r.URL.Path == PathChatCompletions && head.Stream}
 	fw.stripUsage = fw.stream && !head.StreamOptions.IncludeUsage && (rt == contract.VLLM || rt == contract.MLX)
 	if claims.NoStore || p.cfg.Rewrite != nil || fw.stripUsage {
 		if body, err = p.rewrite(claims, body, fw.stripUsage); err != nil {

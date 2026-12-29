@@ -93,7 +93,8 @@ type model struct {
 	spec       contract.PlacedModel
 	state      contract.ModelState
 	tps        float64
-	restarting bool // a ready model whose runtime crashed and is coming back
+	restarting bool  // a ready model whose runtime crashed and is coming back
+	generated  int64 // completion tokens served since this load began
 }
 
 // New returns a loop whose applied version is the one in the state file.
@@ -146,11 +147,22 @@ func (l *Loop) Loaded() []contract.LoadedModel {
 		}
 		out = append(out, contract.LoadedModel{
 			Model: name, Runtime: m.spec.Runtime, Context: m.spec.Context,
-			TokensPerSecond: m.tps, State: m.state,
+			TokensPerSecond: m.tps, State: m.state, GeneratedTokensTotal: m.generated,
 		})
 	}
 	slices.SortFunc(out, func(a, b contract.LoadedModel) int { return strings.Compare(a.Model, b.Model) })
 	return out
+}
+
+// AddGenerated counts completion tokens the proxy passed for a model. The
+// count lives with the model's entry, so it starts from 0 when the model is
+// loaded again, and survives a crash and restart of its runtime.
+func (l *Loop) AddGenerated(name string, tokens int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if m := l.models[name]; m != nil {
+		m.generated += int64(tokens)
+	}
 }
 
 // PoolRanks lists this node's ranks of pooled models, for the heartbeat. A

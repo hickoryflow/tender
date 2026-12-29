@@ -51,6 +51,7 @@ func ReadHardware(modelDir string) contract.Hardware {
 	var st syscall.Statfs_t
 	if syscall.Statfs(modelDir, &st) == nil {
 		hw.DiskFreeMB = int64(st.Bavail) * int64(st.Bsize) >> 20
+		hw.DiskTotalMB = int64(st.Blocks) * int64(st.Bsize) >> 20
 	}
 	return hw
 }

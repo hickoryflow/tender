@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.16.0"
+const ContractVersion = "1.17.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -85,6 +85,10 @@ type Hardware struct {
 	MemoryTotalMB int64  `json:"memory_total_mb"`
 	MemoryFreeMB  int64  `json:"memory_free_mb"`
 	DiskFreeMB    int64  `json:"disk_free_mb,omitempty"`
+	DiskTotalMB   int64  `json:"disk_total_mb,omitempty"` // contract 1.17.0
+	// CPUPercent is a pointer so that an idle machine still reports 0
+	// (contract 1.17.0).
+	CPUPercent *int `json:"cpu_percent,omitempty"`
 	// GPU memory is set only for dedicated NVIDIA GPU memory.
 	GPUMemoryTotalMB int64  `json:"gpu_memory_total_mb,omitempty"`
 	GPUMemoryFreeMB  int64  `json:"gpu_memory_free_mb,omitempty"`
@@ -125,6 +129,8 @@ type LoadedModel struct {
 	Context         int         `json:"context"`
 	TokensPerSecond float64     `json:"tokens_per_second"`
 	State           ModelState  `json:"state,omitempty"`
+	// Contract 1.17.0: completion tokens served since the model loaded.
+	GeneratedTokensTotal int64 `json:"generated_tokens_total"`
 }
 
 type HeartbeatReply struct {

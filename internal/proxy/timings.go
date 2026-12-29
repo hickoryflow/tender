@@ -48,6 +48,9 @@ type timingsReader struct {
 	first, last time.Time
 	usage       *chunkUsage
 	runtime     *llamaTimings
+
+	generated func(int) // Config.Generated for this model, or nil
+	deltas    int       // delta chunks counted so far
 }
 
 type chunkUsage struct {
@@ -127,15 +130,22 @@ func (r *timingsReader) line(line []byte) []byte {
 	if json.Unmarshal(data, &chunk) != nil {
 		return line
 	}
+	n := 0
 	for _, c := range chunk.Choices {
 		d := c.Delta
 		if d.Content != "" || d.Reasoning != "" || d.ReasoningContent != "" || (len(d.ToolCalls) > 0 && string(d.ToolCalls) != "null") {
-			now := r.now()
-			if r.first.IsZero() {
-				r.first = now
-			}
-			r.last = now
-			break
+			n++
+		}
+	}
+	if n > 0 {
+		now := r.now()
+		if r.first.IsZero() {
+			r.first = now
+		}
+		r.last = now
+		r.deltas += n
+		if r.generated != nil {
+			r.generated(n)
 		}
 	}
 	if chunk.Timings != nil {
@@ -173,6 +183,49 @@ func (r *timingsReader) comment() []byte {
 		t.CompletionMS = math.Round(rt.PredictedMS*10) / 10
 		t.PromptTokens, t.CompletionTokens = &rt.PromptN, &rt.PredictedN
 	}
+	// Each delta chunk counted as a token as it passed; the runtime's count
+	// may only add to that, since generated_tokens_total never goes down.
+	if t.CompletionTokens != nil && *t.CompletionTokens > r.deltas && r.generated != nil {
+		r.generated(*t.CompletionTokens - r.deltas)
+	}
 	b, _ := json.Marshal(t)
 	return append(append([]byte(timingsPrefix), b...), "\n\n"...)
 }
+
+// maxUsageBody caps how much of a whole chat reply usageReader keeps to read
+// its usage from. A longer reply still passes through, uncounted.
+const maxUsageBody = 16 << 20
+
+// usageReader passes a whole (non-streamed) chat reply through and, at its
+// end, adds the reply's usage.completion_tokens to generated. It holds the
+// reply only until then.
+type usageReader struct {
+	body      io.ReadCloser
+	buf       []byte
+	over      bool
+	generated func(int)
+}
+
+func (r *usageReader) Read(p []byte) (int, error) {
+	n, err := r.body.Read(p)
+	if !r.over {
+		if len(r.buf)+n > maxUsageBody {
+			r.over, r.buf = true, nil
+		} else {
+			r.buf = append(r.buf, p[:n]...)
+		}
+	}
+	if err == io.EOF && !r.over && r.buf != nil {
+		var reply struct {
+			Usage *chunkUsage `json:"usage"`
+		}
+		if json.Unmarshal(r.buf, &reply) == nil && reply.Usage != nil && reply.Usage.CompletionTokens > 0 {
+			r.generated(reply.Usage.CompletionTokens)
+		}
+		r.buf = nil
+		r.over = true // count once
+	}
+	return n, err
+}
+
+func (r *usageReader) Close() error { return r.body.Close() }

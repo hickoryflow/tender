@@ -88,6 +88,7 @@ type Node struct {
 	log    *slog.Logger
 	proxy  *proxy.Proxy
 	loop   *placement.Loop
+	cpu    cpuSampler
 	wanted chan int64
 	kick   chan struct{}
 	done   chan struct{} // closed after an update is installed, to end Run
@@ -165,6 +166,7 @@ func New(cfg Config) *Node {
 		RoundhouseKey: cfg.RoundhouseKey,
 		Lookup:        n.loop.Endpoint,
 		Rewrite:       cfg.Rewrite,
+		Generated:     n.loop.AddGenerated,
 		Logger:        cfg.Logger,
 	})
 	if cfg.State.Paused {
@@ -308,6 +310,7 @@ func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 		Links:            ReadLinks("/sys"),
 		PoolRanks:        n.loop.PoolRanks(ctx),
 	}
+	hb.Hardware.CPUPercent = n.cpu.percent(ctx)
 	failed := map[contract.RuntimeName]bool{}
 	for _, m := range hb.ModelsLoaded {
 		if m.State == contract.StateFailed {
