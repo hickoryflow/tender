@@ -74,6 +74,36 @@ func ComputeCapability() string {
 
 var computeCap = regexp.MustCompile(`^[0-9]{1,2}\.[0-9]{1,2}$`)
 
+// Driver returns the NVIDIA driver's version, such as "580.196.07", and the
+// newest CUDA version it supports, such as "13.0", from nvidia-smi's header.
+// Either is "" when nvidia-smi is missing or doesn't say. A CUDA build newer
+// than the driver's runs only kernels compiled ahead of time; its PTX, which
+// the driver compiles at load, fails with "unsupported toolchain".
+func Driver() (version, cuda string) {
+	smi := SMI()
+	if smi == "" {
+		return "", ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, smi).Output()
+	if err != nil {
+		return "", ""
+	}
+	if m := driverVersion.FindSubmatch(out); m != nil {
+		version = string(m[1])
+	}
+	if m := cudaVersion.FindSubmatch(out); m != nil {
+		cuda = string(m[1])
+	}
+	return version, cuda
+}
+
+var (
+	driverVersion = regexp.MustCompile(`Driver Version:\s*([0-9]{1,4}(?:\.[0-9]{1,4}){1,3})\b`)
+	cudaVersion   = regexp.MustCompile(`CUDA (?:Driver )?Version:\s*([0-9]{1,2}\.[0-9]{1,2})\b`)
+)
+
 // Env adds WSL's driver directory to PATH and LD_LIBRARY_PATH in env when the
 // directory exists, so runtimes started by the service find nvidia-smi and
 // libcuda.so even when the loader cache lacks them. Elsewhere it returns env

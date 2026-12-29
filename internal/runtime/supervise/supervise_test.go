@@ -420,3 +420,41 @@ func TestCrashAfterPeerLeftDoesNotCount(t *testing.T) {
 		t.Errorf("last event %+v, want failed after 2 counted crashes", last)
 	}
 }
+
+// Explain reads only what the run that just ended wrote: an unfixable error
+// an earlier run left in the log doesn't fail a new run, and one from the
+// current run fails the process at once, before its restarts run out.
+func TestExplainFailsFastOnlyOnThisRunsOutput(t *testing.T) {
+	dir := t.TempDir()
+	s := spec(t, dir, `if [ -e `+dir+`/ran ]; then echo "boom: unfixable"; else touch `+dir+`/ran; echo transient; fi; exit 1`)
+	if err := os.WriteFile(s.LogFile, []byte("old run: unfixable\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var rec recorder
+	p, err := Start(s, Options{BaseBackoff: 10 * time.Millisecond, MaxCrashes: 3, OnEvent: rec.add,
+		Explain: func(out string) (string, bool) {
+			line := strings.TrimSpace(out)
+			return line, strings.Contains(out, "unfixable")
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("process did not fail")
+	}
+	want := []EventKind{EventStarted, EventCrashed, EventStarted, EventFailed}
+	if got := rec.kinds(); !equalKinds(got, want) {
+		t.Fatalf("events %v, want %v", got, want)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	crash, failed := rec.events[1], rec.events[3]
+	if crash.Fatal || !strings.HasSuffix(crash.Err.Error(), ": transient") {
+		t.Errorf("first crash: fatal %v, err %v; want the run's own line, not fatal", crash.Fatal, crash.Err)
+	}
+	if !failed.Fatal || failed.Crashes != 2 || !strings.HasSuffix(failed.Err.Error(), ": boom: unfixable") {
+		t.Errorf("failure: fatal %v after %d crashes, err %v; want fatal after 2 with this run's line", failed.Fatal, failed.Crashes, failed.Err)
+	}
+}

@@ -28,6 +28,8 @@ import (
 	"github.com/hickoryflow/tender/internal/identity"
 	"github.com/hickoryflow/tender/internal/node"
 	"github.com/hickoryflow/tender/internal/nvidia"
+	"github.com/hickoryflow/tender/internal/runtime/pyrt"
+	"github.com/hickoryflow/tender/internal/runtime/vllm"
 	"github.com/hickoryflow/tender/internal/service"
 	"github.com/hickoryflow/tender/internal/state"
 )
@@ -72,7 +74,11 @@ const (
 func Run(in Input) []Check {
 	wsl := goruntime.GOOS == "linux" && service.IsWSL()
 	hw := node.ReadHardware(existingDir(in.Config.ModelDir))
-	cs := []Check{system(), serviceManager(), gpu(wsl), memory(hw.MemoryTotalMB, hw.MemoryFreeMB), disk(in, hw.DiskFreeMB)}
+	cs := []Check{system(), serviceManager(), gpu(wsl)}
+	if hw.Accelerator == "nvidia" {
+		cs = append(cs, cuda(in.Config.RuntimesDir))
+	}
+	cs = append(cs, memory(hw.MemoryTotalMB, hw.MemoryFreeMB), disk(in, hw.DiskFreeMB))
 	var win *windows
 	if wsl {
 		win = readWindows()
@@ -208,6 +214,58 @@ func gpu(wsl bool) Check {
 		gpus[i] = strings.TrimSpace(n) + " (driver " + strings.TrimSpace(v) + ")"
 	}
 	return pass(name, strings.Join(gpus, ", "))
+}
+
+// cuda compares the CUDA version the NVIDIA driver supports with what each
+// installed vLLM CUDA build was made for, and with what the newest pinned
+// vLLM needs. A driver older than a build runs its compiled kernels but
+// can't compile its PTX, so some models crash while loading.
+func cuda(runtimesDir string) Check {
+	const name = "CUDA"
+	driver, have := nvidia.Driver()
+	if have == "" {
+		return warn(name, "nvidia-smi doesn't say which CUDA version the driver supports, so vLLM's needs could not be checked",
+			"Update the NVIDIA driver to a current one.")
+	}
+	found := fmt.Sprintf("Driver %s supports CUDA %s", driver, have)
+	need := vllm.RequiredCUDA(vllm.PinnedVersion)
+	var installed, short []string
+	dirs, _ := filepath.Glob(filepath.Join(runtimesDir, "vllm", "*"))
+	for _, dir := range dirs {
+		m, err := pyrt.ReadMarker(dir)
+		if err != nil || m.Accelerator != "cuda" {
+			continue
+		}
+		toolkit := m.CUDA
+		if toolkit == "" { // installed before Tender recorded it: read torch's +cuNNN
+			if i := strings.Index(m.Packages, "+cu"); i >= 0 && len(m.Packages) >= i+6 {
+				digits := m.Packages[i+3 : i+6]
+				toolkit = digits[:2] + "." + digits[2:]
+			}
+		}
+		if toolkit == "" {
+			continue
+		}
+		installed = append(installed, fmt.Sprintf("vLLM %s (CUDA %s)", m.Version, toolkit))
+		if vllm.OlderCUDA(have, toolkit) {
+			short = append(short, "vLLM "+m.Version)
+		}
+		if vllm.OlderCUDA(need, toolkit) {
+			need = toolkit
+		}
+	}
+	if len(installed) > 0 {
+		found += "; installed: " + strings.Join(installed, ", ")
+	}
+	switch {
+	case len(short) > 0:
+		return warn(name, found+", so "+strings.Join(short, " and ")+" can't load every model, and Tender refuses vLLM models here",
+			fmt.Sprintf("Update the NVIDIA driver to one that supports CUDA %s or later, or use GGUF versions of models, which run on llama.cpp.", need))
+	case vllm.OlderCUDA(have, need):
+		return warn(name, fmt.Sprintf("%s; vLLM %s needs CUDA %s, so Tender refuses vLLM models here", found, vllm.PinnedVersion, need),
+			fmt.Sprintf("Update the NVIDIA driver to one that supports CUDA %s or later, or use GGUF versions of models, which run on llama.cpp.", need))
+	}
+	return pass(name, found)
 }
 
 // nvidiaPCI reports whether a display or 3D controller from NVIDIA (vendor

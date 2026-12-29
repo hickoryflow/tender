@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.14.0"
+const ContractVersion = "1.15.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -96,6 +96,8 @@ type Hardware struct {
 	MemoryBandwidthGBPerS float64 `json:"memory_bandwidth_gb_per_s,omitempty"`
 	MemoryBandwidthSource string  `json:"memory_bandwidth_source,omitempty"`
 	GPUComputeCapability  string  `json:"gpu_compute_capability,omitempty"`
+	GPUDriverVersion      string  `json:"gpu_driver_version,omitempty"` // contract 1.15.0
+	GPUCUDAVersion        string  `json:"gpu_cuda_version,omitempty"`   // contract 1.15.0
 }
 
 type RuntimeStatus struct {

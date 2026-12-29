@@ -8,7 +8,9 @@ package supervise
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"slices"
@@ -61,6 +63,9 @@ type Event struct {
 	PID     int
 	Crashes int
 	Err     error
+	// Fatal marks a failure Explain said no restart can fix, so the
+	// process failed without using up its restarts.
+	Fatal bool
 }
 
 // Options tune supervision. Zero values take the defaults in brackets.
@@ -86,6 +91,12 @@ type Options struct {
 	// OnEvent, when set, receives every lifecycle event. It is called from
 	// the supervising goroutine and must not block.
 	OnEvent func(Event)
+	// Explain, when set, reads what the process wrote to LogFile during the
+	// run that just ended, at most its last 64 KiB, and returns the line that
+	// says why it exited, or "", which then follows the exit error. fatal
+	// says no restart can fix it, such as an unsupported model or a CUDA
+	// build the driver can't run, so the process fails at once.
+	Explain func(out string) (why string, fatal bool)
 }
 
 // Process is one supervised process.
@@ -97,6 +108,8 @@ type Process struct {
 	state   State
 	pid     int
 	crashes int
+
+	logStart int64 // the log's size when the current run started
 
 	quit     chan struct{} // closed by Stop
 	release  chan struct{} // closed by Detach
@@ -231,6 +244,11 @@ func (p *Process) supervise(exited <-chan error) {
 			}
 			crashes, pid := p.crashes, p.pid
 			p.mu.Unlock()
+			err, fatal := p.explain(err)
+			if fatal {
+				p.finish(Failed, Event{Kind: EventFailed, PID: pid, Crashes: crashes, Err: err, Fatal: true})
+				return
+			}
 			p.emit(Event{Kind: EventCrashed, PID: pid, Crashes: crashes, Err: err})
 			if crashes >= p.opts.MaxCrashes {
 				p.finish(Failed, Event{Kind: EventFailed, PID: pid, Crashes: crashes, Err: err})
@@ -281,6 +299,35 @@ func (p *Process) supervise(exited <-chan error) {
 	}
 }
 
+// explain adds Options.Explain's line to the exit error of the run that just
+// ended, and reports whether it is fatal.
+func (p *Process) explain(err error) (error, bool) {
+	if p.opts.Explain == nil {
+		return err, false
+	}
+	f, ferr := os.Open(p.spec.LogFile)
+	if ferr != nil {
+		return err, false
+	}
+	defer f.Close()
+	start := p.logStart
+	if fi, serr := f.Stat(); serr == nil {
+		if fi.Size() < start {
+			start = 0 // the log was replaced
+		}
+		start = max(start, fi.Size()-64<<10)
+	}
+	out, _ := io.ReadAll(io.NewSectionReader(f, start, 64<<10))
+	why, fatal := p.opts.Explain(string(out))
+	if why == "" {
+		return err, false
+	}
+	if err == nil {
+		return errors.New(why), fatal
+	}
+	return fmt.Errorf("%w: %s", err, why), fatal
+}
+
 func (p *Process) finish(s State, e Event) {
 	os.Remove(p.spec.PIDFile)
 	p.setState(s)
@@ -307,6 +354,9 @@ func (p *Process) launch() (int, <-chan error, error) {
 		return 0, nil, err
 	}
 	defer logf.Close()
+	if fi, err := logf.Stat(); err == nil {
+		p.logStart = fi.Size()
+	}
 	cmd := exec.Command(p.spec.Path, p.spec.Args...)
 	cmd.Env = p.spec.Env
 	cmd.Dir = p.spec.Dir
@@ -345,6 +395,10 @@ func (p *Process) adopt() (pid int, exited <-chan error, ok bool) {
 	}
 	ch := watch(pf.PID, pf.Start, p.release)
 	if pf.Path == p.spec.Path && slices.Equal(pf.Args, p.spec.Args) {
+		// The adopted run's start is unknown, so Explain reads from here.
+		if fi, err := os.Stat(p.spec.LogFile); err == nil {
+			p.logStart = fi.Size()
+		}
 		return pf.PID, ch, true
 	}
 	stopGroup(pf.PID, ch, p.opts.StopTimeout)

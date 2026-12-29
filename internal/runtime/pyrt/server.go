@@ -108,6 +108,9 @@ func (s *Servers) LoadPool(ctx context.Context, model string, build func(port in
 	spec.LogFile, spec.PIDFile = base+".log", base+".pid"
 	opts := s.Supervise
 	opts.Ready, opts.Lost = rank.Ready, rank.Lost
+	if opts.Explain == nil {
+		opts.Explain = Explain
+	}
 	opts.OnEvent = func(e supervise.Event) {
 		if s.OnEvent != nil {
 			s.OnEvent(model, e)

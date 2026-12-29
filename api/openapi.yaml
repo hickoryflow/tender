@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.14.0
+  version: 1.15.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -226,6 +226,8 @@ components:
             memory_bandwidth_gb_per_s: {type: number, exclusiveMinimum: 0, description: "Contract 1.13.0 and later: the memory bandwidth models are read from, in gigabytes per second: the first NVIDIA GPU's, or unified memory's on Apple silicon and the DGX Spark. Absent when Tender doesn't know the chip"}
             memory_bandwidth_source: {type: string, enum: [spec_table, measured], description: "Contract 1.13.0 and later, with memory_bandwidth_gb_per_s: spec_table is the published figure for the chip's name; measured is Tender's own measurement"}
             gpu_compute_capability: {type: string, pattern: '^[0-9]{1,2}\.[0-9]{1,2}$', description: "Contract 1.14.0 and later: the first NVIDIA GPU's compute capability as nvidia-smi reports it, such as 12.1 on GB10. Only on NVIDIA nodes. Flare runs only on 10.3, 12.0 and 12.1"}
+            gpu_driver_version: {type: string, pattern: '^[0-9]{1,4}(\.[0-9]{1,4}){1,3}$', description: "Contract 1.15.0 and later: the NVIDIA driver version as nvidia-smi reports it, such as 580.196.07. Only on NVIDIA nodes, and left out when nvidia-smi doesn't report it, never empty"}
+            gpu_cuda_version: {type: string, pattern: '^[0-9]{1,2}\.[0-9]{1,2}$', description: "Contract 1.15.0 and later: the newest CUDA version the NVIDIA driver supports, from nvidia-smi's header, such as 13.0. Only on NVIDIA nodes, and left out when nvidia-smi doesn't report it, never empty; absent means unknown. A vLLM CUDA build needs a driver that supports its toolkit, since an older driver can't compile its PTX: vLLM 0.35.0 and 0.36.0 need 13.2. Tender rejects a vllm placement on an older driver with placement_rejected naming the model"}
         links:
           type: array
           description: "Contract 1.12.0 and later: the node's direct-link ports, one entry per network interface backed by an RDMA device (RoCE or InfiniBand), such as a DGX Spark's ConnectX-7 port, which shows as two interfaces. Empty or absent when the node has none. Roundhouse pairs two nodes into a pool only when they share a link subnet"

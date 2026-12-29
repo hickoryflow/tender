@@ -28,6 +28,8 @@ Run `sudo tender doctor`. It checks the computer and Tender one thing at a time 
 - **warn** means Tender works, but not as well as it could. For example, the disk has less room than Tender is allowed to use, or Windows may switch Linux off when no window is open.
 - **FAIL** means Tender can't work until you fix it.
 
+On a computer with an NVIDIA graphics card, the **CUDA** line says whether its driver is new enough for vLLM. If it warns, models in Roundhouse that run on vLLM can't load on this computer until you update the graphics card driver; models in GGUF format still work.
+
 Under each warn or FAIL line is a **Fix:** line that says what to do. Tender never installs graphics card drivers for you, so some fixes are steps you take yourself. When you're done, run `sudo tender doctor` again to check.
 
 `tender join` runs the same checks before it connects. If one fails, it stops and your join code stays unused, so you can fix the problem and paste the same line again.

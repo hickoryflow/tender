@@ -666,7 +666,11 @@ func run(args []string) error {
 		case supervise.EventStarted:
 			n.ModelRestarted(model) // only acts after a crash
 		case supervise.EventFailed:
-			n.ModelFailed(model, fmt.Sprintf("runtime crashed %d times: %v", e.Crashes, e.Err))
+			if e.Fatal {
+				n.ModelFailed(model, fmt.Sprintf("runtime failed, and restarting won't help: %v", e.Err))
+			} else {
+				n.ModelFailed(model, fmt.Sprintf("runtime crashed %d times: %v", e.Crashes, e.Err))
+			}
 		}
 	})
 	defer ads.detach() // runtimes keep serving; the next Tender adopts them

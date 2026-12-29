@@ -42,6 +42,9 @@ type Marker struct {
 	// Packages are the installed versions the runtime reported, such as
 	// "vllm 0.35.0+cpu torch 2.14.0+cpu".
 	Packages string `json:"packages"`
+	// CUDA is the CUDA toolkit of a CUDA build, such as "13.2", which the
+	// driver must support; empty for other builds.
+	CUDA string `json:"cuda,omitempty"`
 }
 
 const markerFile = "tender-install.json"

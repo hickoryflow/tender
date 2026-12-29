@@ -33,13 +33,17 @@ const PinnedVersion = "0.36.0"
 // builds are the vLLM releases this Tender installs, by version: Roundhouse
 // names one in runtime_version, so a node keeps running the older one until
 // Roundhouse moves its models to the newer. cpuTag is the Python tag of the
-// CPU wheel on vLLM's GitHub release.
+// CPU wheel on vLLM's GitHub release. cuda is the CUDA toolkit of its CUDA
+// wheels, the only ones vLLM publishes for that version (PyPI and
+// wheels.vllm.ai have no other), and the driver must support at least that:
+// an older driver runs the compiled kernels but can't compile the wheels'
+// PTX, so a model that needs a PTX-only kernel crashes mid-load.
 var builds = map[string]struct {
-	cpuTag  string
-	parsers []string
+	cpuTag, cuda string
+	parsers      []string
 }{
-	"0.35.0":      {"cp38", reasoningParsers035},
-	PinnedVersion: {"cp311", append(slices.Clone(reasoningParsers035), "ergo", "qwen4")},
+	"0.35.0":      {"cp38", "13.2", reasoningParsers035},
+	PinnedVersion: {"cp311", "13.2", append(slices.Clone(reasoningParsers035), "ergo", "qwen4")},
 }
 
 // Config says where the adapter keeps its files.
@@ -53,6 +57,9 @@ type Config struct {
 	Accelerator string
 	// CPUKVCacheGB is the KV cache size of the CPU build [1].
 	CPUKVCacheGB int
+	// Driver returns the NVIDIA driver's version and the newest CUDA version
+	// it supports [nvidia.Driver].
+	Driver func() (version, cuda string)
 	// Supervise tunes restarts. OnEvent there is replaced by the one below.
 	Supervise supervise.Options
 	// OnEvent, when set, receives each server process's lifecycle events.
@@ -77,6 +84,9 @@ func New(cfg Config) *Adapter {
 	}
 	if cfg.CPUKVCacheGB <= 0 {
 		cfg.CPUKVCacheGB = 1
+	}
+	if cfg.Driver == nil {
+		cfg.Driver = nvidia.Driver
 	}
 	return &Adapter{
 		cfg:    cfg,
@@ -140,6 +150,11 @@ func (a *Adapter) Install(ctx context.Context, version string, sources []contrac
 		return fmt.Errorf("vllm: installing from runtime_source is not supported; vLLM installs from PyPI")
 	}
 	accel := a.accelerator()
+	if accel == "cuda" {
+		if err := a.checkDriver(version); err != nil {
+			return fmt.Errorf("vllm: %w", err)
+		}
+	}
 	dir := filepath.Join(a.installRoot(), version)
 	if m, err := pyrt.ReadMarker(dir); err == nil && m.Accelerator == accel {
 		return nil
@@ -150,7 +165,9 @@ func (a *Adapter) Install(ctx context.Context, version string, sources []contrac
 		if _, err := gpuMemoryMB(ctx); err != nil {
 			return err
 		}
-		pip = []string{"vllm==" + version, "--torch-backend", "auto"}
+		// torch built for the wheel's CUDA, such as cu132, not whatever uv
+		// would pick for the driver: vLLM's kernels need the same toolkit.
+		pip = []string{"vllm==" + version, "--torch-backend", "cu" + strings.ReplaceAll(b.cuda, ".", "")}
 	case "cpu":
 		arch := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
 		pip = []string{
@@ -174,7 +191,11 @@ func (a *Adapter) Install(ctx context.Context, version string, sources []contrac
 			return fmt.Errorf("vllm install: the CUDA build of torch finds no usable GPU; update the NVIDIA driver to one that supports %s (%v)", pkgs, err)
 		}
 	}
-	return pyrt.WriteMarker(dir, pyrt.Marker{Version: version, Accelerator: accel, Packages: pkgs})
+	m := pyrt.Marker{Version: version, Accelerator: accel, Packages: pkgs}
+	if accel == "cuda" {
+		m.CUDA = b.cuda
+	}
+	return pyrt.WriteMarker(dir, m)
 }
 
 func (a *Adapter) Detect(ctx context.Context) (rt.Install, bool, error) {
@@ -233,17 +254,50 @@ var reasoningParsers035 = strings.Fields(`beam cohere_command3 cohere_command4
 	step3 step3p5 step5 zaya`)
 
 // CheckModel refuses a model vLLM would fail to start: one on a vLLM version
-// this Tender doesn't install, or whose reasoning parser that version does
-// not register. The placement loop rejects the placement.
+// this Tender doesn't install, on a driver older than that version's CUDA,
+// or whose reasoning parser that version does not register. The placement loop rejects the placement.
 func (a *Adapter) CheckModel(m contract.PlacedModel) error {
 	b, ok := builds[m.RuntimeVersion]
 	if !ok {
 		return fmt.Errorf("model %s needs vLLM %s, which this Tender does not install (it pins %s); update Tender", m.Model, m.RuntimeVersion, strings.Join(slices.Sorted(maps.Keys(builds)), " and "))
 	}
+	if a.accelerator() == "cuda" {
+		if err := a.checkDriver(m.RuntimeVersion); err != nil {
+			return fmt.Errorf("model %s: %w", m.Model, err)
+		}
+	}
 	if m.ReasoningParser != "" && !slices.Contains(b.parsers, m.ReasoningParser) {
 		return fmt.Errorf("model %s asks for reasoning parser %q, which vLLM %s does not have", m.Model, m.ReasoningParser, m.RuntimeVersion)
 	}
 	return nil
+}
+
+// checkDriver refuses a driver that supports an older CUDA than version's
+// wheels. A driver nvidia-smi doesn't describe is left to Install's checks.
+func (a *Adapter) checkDriver(version string) error {
+	need := builds[version].cuda
+	driver, cuda := a.cfg.Driver()
+	if cuda == "" || !OlderCUDA(cuda, need) {
+		return nil
+	}
+	return fmt.Errorf("NVIDIA driver %s supports CUDA %s; vLLM %s for %s-%s needs CUDA %s. Update the NVIDIA driver, or use a GGUF version of this model",
+		driver, cuda, version, runtime.GOOS, runtime.GOARCH, need)
+}
+
+// RequiredCUDA is the CUDA version the driver must support for vLLM version,
+// or "" for a version this Tender doesn't install.
+func RequiredCUDA(version string) string { return builds[version].cuda }
+
+// OlderCUDA reports whether CUDA version a, such as "13.0", is older than b,
+// such as "13.2". Minor versions compare as numbers, so 13.10 is newer.
+func OlderCUDA(a, b string) bool {
+	am, an, _ := strings.Cut(a, ".")
+	bm, bn, _ := strings.Cut(b, ".")
+	num := func(s string) int { n, _ := strconv.Atoi(s); return n }
+	if num(am) != num(bm) {
+		return num(am) < num(bm)
+	}
+	return num(an) < num(bn)
 }
 
 // Load starts `vllm serve` for m and returns once it listens, which vLLM
