@@ -503,6 +503,9 @@ func status(args []string) error {
 		if m.FlashInfer != nil {
 			notes = append(notes, map[bool]string{true: "FlashInfer on", false: "FlashInfer off"}[*m.FlashInfer])
 		}
+		if m.Speculation == "off" {
+			notes = append(notes, "speculation off: it failed to start with it")
+		}
 		if r := m.SpeculativeAcceptanceRate; r != nil {
 			notes = append(notes, fmt.Sprintf("speculation accepts %.0f%% of drafts", *r*100))
 		}

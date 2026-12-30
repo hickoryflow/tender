@@ -418,8 +418,8 @@ func TestSpeculationFallback(t *testing.T) {
 	if e := find(contract.EventFailed, "r"); e == nil || !strings.Contains(e.Detail, "fake: r out of memory") || find(contract.EventSpeculationDisabled, "r") != nil {
 		t.Errorf("r: failed %+v, want the first start's error and no speculation_disabled; events %+v", e, events)
 	}
-	if got := l.Loaded(); len(got) != 2 || got[0].State != contract.StateReady || got[1].State != contract.StateFailed {
-		t.Errorf("models_loaded = %+v, want q ready and r failed", got)
+	if got := l.Loaded(); len(got) != 2 || got[0].State != contract.StateReady || got[0].Speculation != "off" || got[1].State != contract.StateFailed {
+		t.Errorf("models_loaded = %+v, want q ready with speculation off and r failed", got)
 	}
 
 	// The next placement version tries speculation again, here successfully.
@@ -427,6 +427,9 @@ func TestSpeculationFallback(t *testing.T) {
 	apply(2, q)
 	if got := strings.Join(starts, ","); got != "q+spec" {
 		t.Errorf("v2 starts %s, want q started again with speculation", got)
+	}
+	if got := l.Loaded(); len(got) != 1 || got[0].Speculation != "on" {
+		t.Errorf("models_loaded = %+v, want speculation on", got)
 	}
 	// A model running with its speculation stays as it is.
 	apply(3, q)

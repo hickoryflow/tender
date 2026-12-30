@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.21.0"
+const ContractVersion = "1.22.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -142,6 +142,9 @@ type LoadedModel struct {
 	SpeculativeAcceptanceRate *float64 `json:"speculative_acceptance_rate,omitempty"`
 	FP4Path                   string   `json:"fp4_path,omitempty"` // native or marlin
 	FlashInfer                *bool    `json:"flashinfer,omitempty"`
+	// Contract 1.22.0: "on" or "off" once a model placed with
+	// speculative_config has started.
+	Speculation string `json:"speculation,omitempty"`
 }
 
 type HeartbeatReply struct {

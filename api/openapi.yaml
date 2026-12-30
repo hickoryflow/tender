@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.21.0
+  version: 1.22.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -303,6 +303,7 @@ components:
               speculative_acceptance_rate: {type: number, minimum: 0, maximum: 1, description: "Contract 1.21.0 and later, vllm only: the draft acceptance rate vLLM last logged for this model, when speculation is on. Absent otherwise"}
               fp4_path: {type: string, enum: [native, marlin], description: "Contract 1.21.0 and later, vllm only: how vLLM runs this model's FP4 weights, read from its startup log. Absent for non-FP4 models"}
               flashinfer: {type: boolean, description: "Contract 1.21.0 and later, vllm only: whether vLLM started with FlashInfer kernels enabled"}
+              speculation: {type: string, enum: ["on", "off"], description: "Contract 1.22.0 and later, vllm only, when the placement carries speculative_config: on when vLLM is running with it, off when Tender fell back to starting without it (the speculation_disabled event says why). Absent when the placement carries no speculative_config, and while the model is still starting"}
               state: {type: string, enum: [loading, ready, draining, failed]}
         queue_depth: {type: integer, minimum: 0}
         placement_version: {type: integer, minimum: 0, description: The placement version the node has applied}

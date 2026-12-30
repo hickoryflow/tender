@@ -159,6 +159,12 @@ func (l *Loop) Loaded() []contract.LoadedModel {
 			TokensPerSecond: m.tps, State: m.state, GeneratedTokensTotal: m.generated, Slots: m.slots,
 			FP4Path: m.fp4Path, FlashInfer: m.flashinfer,
 		})
+		switch {
+		case m.specOff:
+			out[len(out)-1].Speculation = "off"
+		case m.speculating:
+			out[len(out)-1].Speculation = "on"
+		}
 	}
 	l.mu.Unlock()
 	// The acceptance rate changes while the model serves, so it is read
