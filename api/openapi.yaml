@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.22.0
+  version: 1.23.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -220,6 +220,7 @@ components:
             arch: {type: string, enum: [amd64, arm64], description: "CPU architecture, as Go's GOARCH. Nodes on contract 1.4.0 and later always send it; older nodes leave it out"}
             disk_free_mb: {type: integer, minimum: 0}
             disk_total_mb: {type: integer, minimum: 0, description: "Contract 1.17.0 and later: the total size of the filesystem holding the model directory, the one disk_free_mb measures. Absent when Tender can't read it"}
+            disk_limit_mb: {type: integer, minimum: 0, description: "Contract 1.23.0 and later: the most space model files may use, Tender's disk_limit_gb times 1024. Roundhouse takes the room for another model as the smaller of disk_free_mb and disk_limit_mb less the size_mb of every model_files entry"}
             cpu_percent: {type: integer, minimum: 0, maximum: 100, description: "Contract 1.17.0 and later: whole-machine CPU busy percent, all cores together, over the interval since the previous heartbeat (Linux, from /proc/stat), or over a short sample where Tender can't measure the interval (macOS). Under WSL, the WSL VM's. Absent when Tender can't measure it"}
             gpu_utilization_percent: {type: integer, minimum: 0, maximum: 100, description: "NVIDIA GPU busy percent, averaged over all GPUs, from any process on the machine. Only on NVIDIA nodes"}
             gpu_memory_total_mb: {type: integer, minimum: 0, description: "NVIDIA GPU memory summed over all GPUs. Only on nodes with dedicated NVIDIA GPU memory; unified-memory nodes (Apple silicon, DGX Spark) leave it out and memory_total_mb applies. A model that fits the sum may still not fit one GPU, so the node's own fit check can reject it"}
@@ -308,6 +309,20 @@ components:
         queue_depth: {type: integer, minimum: 0}
         placement_version: {type: integer, minimum: 0, description: The placement version the node has applied}
         draining: {type: boolean, description: True after `tender drain`}
+        prefetch:
+          type: array
+          description: "Contract 1.23.0 and later: one entry per model in the last heartbeat reply's prefetch that is not yet complete on disk. A model whose files are complete shows in model_files and models_on_disk instead, and leaves this list. Empty or absent when nothing is being prefetched"
+          items:
+            type: object
+            required: [model, sha256, state]
+            additionalProperties: false
+            properties:
+              model: {type: string}
+              sha256: {type: string}
+              state: {type: string, enum: [waiting, downloading, failed], description: "waiting: queued behind a placement download or another prefetch. failed: it does not fit, it is in use, or its download or sha256 check failed; detail says which"}
+              bytes_done: {type: integer, minimum: 0}
+              bytes_total: {type: integer, minimum: 0}
+              detail: {type: string, maxLength: 2000, description: "Human-readable reason on failed, shown in the admin console"}
     HeartbeatReply:
       type: object
       required: [placement_version]
@@ -324,6 +339,20 @@ components:
             source: {type: string, format: uri}
             sha256: {type: string}
             signature: {type: string, description: "Ed25519 release-key signature, base64, over \"tender \" + tender_version_wanted + \"\\n\" + sha256 (lowercase hex) + \"\\n\". Tender refuses a version older than the one it runs"}
+        prefetch:
+          type: array
+          description: "Contract 1.23.0 and later: models to download into the model directory without loading them, so a later placement with the same model, runtime and sha256 finds its files on disk and only loads. Tender stores each exactly as a placement download would, unpacked when its source is a tar, with its .sha256, checks the sha256, and never loads it. It downloads one at a time, after any placement download, and skips a model the placement already lists. Before starting one it applies the placement's disk check: size_mb must fit in free disk and under disk_limit_gb, counting the files already there; when it does not, it reports state failed and checks again with each reply. A failed download or sha256 check is deleted and tried again after 10 minutes while it is still listed. When another version of the same model name is on disk, Tender replaces it only once the new files are complete and checked, and only while that model is neither in the placement nor loaded or draining; otherwise it reports failed. A model that leaves the list stops downloading and its partial download is deleted; complete files stay until delete_files names them. Tender sends no download_progress events for prefetches; the heartbeat's prefetch reports them. Roundhouse sends it only to nodes whose heartbeat reports contract_version 1.23.0 or later. Absent or empty means nothing to prefetch"
+          items:
+            type: object
+            required: [model, runtime, source, sha256, size_mb]
+            additionalProperties: false
+            properties:
+              model: {type: string}
+              runtime: {$ref: '#/components/schemas/RuntimeName'}
+              source: {type: string, format: uri, description: "Short-lived signed link into Roundhouse's model cache, fresh in every reply"}
+              sha256: {type: string}
+              size_mb: {type: integer, minimum: 0}
+              source_format: {type: string, enum: [tar], description: "As on PlacedModel: only on llamacpp models whose source is a tar of one GGUF split into several files"}
     Placement:
       type: object
       required: [version, models]

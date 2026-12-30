@@ -87,6 +87,8 @@ type Loop struct {
 	applied int64 // version of the last placement applied
 	handled int64 // version of the last placement applied or rejected
 	closed  bool  // set by UnloadAll; later placements are ignored
+
+	pf prefetcher // contract 1.23.0, prefetch.go
 }
 
 type model struct {
@@ -118,6 +120,7 @@ func New(cfg Config) *Loop {
 		cfg.Logger = slog.Default()
 	}
 	l := &Loop{cfg: cfg, adapters: map[contract.RuntimeName]runtime.Adapter{}, models: map[string]*model{}}
+	l.pf.init()
 	for _, a := range cfg.Adapters {
 		l.adapters[a.Name()] = a
 	}
@@ -485,7 +488,7 @@ func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) erro
 			return err
 		}
 	}
-	l.deleteFiles(p)
+	l.exclusive(func() { l.deleteFiles(p) })
 	l.clearPoolCaches(p)
 
 	saved := contract.Placement{Version: p.Version, Models: slices.Clone(p.Models)}
@@ -824,16 +827,20 @@ func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
 		l.report(contract.Event{Type: contract.EventRuntimeInstalled, Runtime: m.Runtime, Detail: m.RuntimeVersion})
 	}
 
-	if !noDownload(m) && !l.onDisk(ctx, ad, m) {
-		var gate progressGate
-		err := ad.Download(ctx, m, func(done, total int64) {
-			if gate.pass(done, total, time.Now()) {
-				l.report(contract.Event{Type: contract.EventDownloadProgress, Model: m.Model, Runtime: m.Runtime, BytesDone: done, BytesTotal: total})
-			}
-		})
-		if err != nil {
-			return fmt.Errorf("downloading: %w", err)
+	// A placement download goes before any prefetch, and a prefetch of the
+	// same model resumes as this download.
+	l.exclusive(func() {
+		if !noDownload(m) && !l.onDisk(ctx, ad, m) {
+			var gate progressGate
+			err = ad.Download(ctx, m, func(done, total int64) {
+				if gate.pass(done, total, time.Now()) {
+					l.report(contract.Event{Type: contract.EventDownloadProgress, Model: m.Model, Runtime: m.Runtime, BytesDone: done, BytesTotal: total})
+				}
+			})
 		}
+	})
+	if err != nil {
+		return fmt.Errorf("downloading: %w", err)
 	}
 
 	logPath, logStart := runtimeLog(ad, m.Model)

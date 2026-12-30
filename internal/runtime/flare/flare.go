@@ -257,6 +257,11 @@ func (a *Adapter) DeleteModel(model string) (int64, bool, error) {
 	return rt.DeleteModelFiles(a.models.Dir, model)
 }
 
+// DeletePartial deletes the model's partial downloads (rt.DeletePartialFiles).
+func (a *Adapter) DeletePartial(model string) error {
+	return rt.DeletePartialFiles(a.models.Dir, model)
+}
+
 // Download fetches and unpacks the core's tar, verified against its SHA-256.
 func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress rt.Progress) error {
 	return a.models.Download(ctx, m, progress)

@@ -74,6 +74,11 @@ func (a *Adapter) DeleteModel(model string) (int64, bool, error) {
 	return rt.DeleteModelFiles(a.cfg.ModelDir, model)
 }
 
+// DeletePartial deletes the model's partial downloads (rt.DeletePartialFiles).
+func (a *Adapter) DeletePartial(model string) error {
+	return rt.DeletePartialFiles(a.cfg.ModelDir, model)
+}
+
 // modelFile maps a model name, which may contain slashes, to its file.
 func (a *Adapter) modelFile(model string) (string, error) {
 	name := strings.ReplaceAll(model, "/", "--")
@@ -150,14 +155,16 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 	dir := splitDir(path)
 	switch m.SourceFormat {
 	case "":
+		// Fetch renames the checked file into place, so another version
+		// stays until then (contract 1.23.0's prefetch relies on it).
+		if err := download.Fetch(ctx, a.cfg.HTTPClient, m.Source, path, m.SHA256, progress); err != nil {
+			return err
+		}
 		if _, ok := firstSplit(dir); ok {
 			os.Remove(dir + ".sha256")
 			if err := os.RemoveAll(dir); err != nil {
 				return err
 			}
-		}
-		if err := download.Fetch(ctx, a.cfg.HTTPClient, m.Source, path, m.SHA256, progress); err != nil {
-			return err
 		}
 		return os.WriteFile(path+".sha256", []byte(sum+"\n"), 0o644)
 	case "tar":
@@ -170,8 +177,20 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 			return nil
 		}
 	}
-	// An unpack that stopped part way leaves a directory without its
-	// .sha256 file and a cut tar, which Fetch downloads again.
+	// The splits unpack into a temporary directory, and another version is
+	// replaced only once they are complete. An unpack that stopped part way
+	// leaves that directory and a cut tar, which Fetch downloads again.
+	archive := filepath.Join(a.cfg.ModelDir, ".downloads", filepath.Base(dir)+".gguf.tar")
+	if err := download.Fetch(ctx, a.cfg.HTTPClient, m.Source, archive, m.SHA256, progress); err != nil {
+		return err
+	}
+	tmp := filepath.Join(a.cfg.ModelDir, ".tmp-"+filepath.Base(dir))
+	if err := os.RemoveAll(tmp); err != nil {
+		return err
+	}
+	if err := unpackSplits(archive, tmp); err != nil {
+		return fmt.Errorf("llamacpp: unpacking %s: %w", m.Model, err)
+	}
 	for _, p := range []string{dir + ".sha256", path, path + ".sha256"} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -180,12 +199,8 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
-	archive := filepath.Join(a.cfg.ModelDir, ".downloads", filepath.Base(dir)+".gguf.tar")
-	if err := download.Fetch(ctx, a.cfg.HTTPClient, m.Source, archive, m.SHA256, progress); err != nil {
+	if err := os.Rename(tmp, dir); err != nil {
 		return err
-	}
-	if err := unpackSplits(archive, dir); err != nil {
-		return fmt.Errorf("llamacpp: unpacking %s: %w", m.Model, err)
 	}
 	os.Remove(archive)
 	return os.WriteFile(dir+".sha256", []byte(sum+"\n"), 0o644)

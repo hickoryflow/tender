@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.22.0"
+const ContractVersion = "1.23.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -49,6 +49,30 @@ type Heartbeat struct {
 	Draining         bool            `json:"draining,omitempty"`
 	Links            []Link          `json:"links,omitempty"`
 	PoolRanks        []PoolRank      `json:"pool_ranks,omitempty"`
+	// Prefetch reports the reply's prefetch models not yet on disk
+	// (contract 1.23.0).
+	Prefetch []PrefetchStatus `json:"prefetch,omitempty"`
+}
+
+// PrefetchModel is one model a heartbeat reply asks the node to download
+// without loading (contract 1.23.0).
+type PrefetchModel struct {
+	Model        string      `json:"model"`
+	Runtime      RuntimeName `json:"runtime"`
+	Source       string      `json:"source"`
+	SHA256       string      `json:"sha256"`
+	SizeMB       int64       `json:"size_mb"`
+	SourceFormat string      `json:"source_format,omitempty"`
+}
+
+// PrefetchStatus is a prefetch model's progress in the heartbeat.
+type PrefetchStatus struct {
+	Model      string `json:"model"`
+	SHA256     string `json:"sha256"`
+	State      string `json:"state"` // waiting, downloading or failed
+	BytesDone  int64  `json:"bytes_done,omitempty"`
+	BytesTotal int64  `json:"bytes_total,omitempty"`
+	Detail     string `json:"detail,omitempty"`
 }
 
 // Link is a network interface backed by an RDMA device, such as a DGX
@@ -86,6 +110,7 @@ type Hardware struct {
 	MemoryFreeMB  int64  `json:"memory_free_mb"`
 	DiskFreeMB    int64  `json:"disk_free_mb,omitempty"`
 	DiskTotalMB   int64  `json:"disk_total_mb,omitempty"` // contract 1.17.0
+	DiskLimitMB   int64  `json:"disk_limit_mb,omitempty"` // contract 1.23.0
 	// CPUPercent is a pointer so that an idle machine still reports 0
 	// (contract 1.17.0).
 	CPUPercent *int `json:"cpu_percent,omitempty"`
@@ -151,6 +176,8 @@ type HeartbeatReply struct {
 	PlacementVersion    int64         `json:"placement_version"`
 	TenderVersionWanted string        `json:"tender_version_wanted,omitempty"`
 	TenderUpdate        *TenderUpdate `json:"tender_update,omitempty"`
+	// Prefetch: models to download without loading (contract 1.23.0).
+	Prefetch []PrefetchModel `json:"prefetch,omitempty"`
 }
 
 type TenderUpdate struct {

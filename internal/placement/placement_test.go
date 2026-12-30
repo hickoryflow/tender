@@ -437,3 +437,56 @@ func TestSpeculationFallback(t *testing.T) {
 		t.Errorf("v3 starts %v, want none", starts)
 	}
 }
+
+// Prefetch downloads a model without loading it, checks the disk limit
+// counting the files already there, and never replaces another version of a
+// placed model; a model the placement lists with the same sha256 is left to
+// the placement.
+func TestPrefetch(t *testing.T) {
+	ctx := context.Background()
+	fake := runtimetest.New(contract.LlamaCpp)
+	defer fake.Close()
+	l := New(Config{
+		Adapters:    []runtime.Adapter{fake},
+		Resources:   func() Resources { return Resources{MemTotalMB: 1 << 20, MemFreeMB: 1 << 20, DiskFreeMB: 1 << 20} },
+		DiskLimitMB: 100,
+		State:       &state.State{}, StateFile: filepath.Join(t.TempDir(), "state.json"),
+		Report: func(contract.Event) {}, Drainer: noDrain{},
+	})
+	placed := contract.PlacedModel{Model: "p", Runtime: contract.LlamaCpp, RuntimeVersion: "b1", SHA256: "aa", SizeMB: 10, MemoryMB: 10}
+	if err := l.Apply(ctx, contract.Placement{Version: 1, Models: []contract.PlacedModel{placed}}); err != nil {
+		t.Fatal(err)
+	}
+	pf := func(model, sha string, mb int64) contract.PrefetchModel {
+		return contract.PrefetchModel{Model: model, Runtime: contract.LlamaCpp, Source: "http://cache/" + model, SHA256: sha, SizeMB: mb}
+	}
+	l.SetPrefetch([]contract.PrefetchModel{
+		pf("a", "a1", 60),  // 10 MB used + 60 fits the 100 MB limit
+		pf("b", "b1", 40),  // then 70 + 40 doesn't
+		pf("p", "bb", 10),  // another version of a placed model
+		pf("p2", "aa", 10), // fits, downloaded last
+	})
+	for l.prefetchOne(ctx) {
+	}
+	calls := fake.Calls()
+	if !slices.Contains(calls, "download a") || !slices.Contains(calls, "download p2") || slices.Contains(calls, "download b") || slices.Contains(calls, "load a") || fake.Loaded("a") {
+		t.Errorf("calls %v: want a and p2 downloaded and not loaded, b not downloaded", calls)
+	}
+	got := map[string]contract.PrefetchStatus{}
+	for _, s := range l.PrefetchStatus(ctx) {
+		got[s.Model] = s
+	}
+	if _, ok := got["a"]; ok || got["b"].State != "failed" || !strings.Contains(got["b"].Detail, "of the 100 MB limit") ||
+		got["p"].State != "failed" || !strings.Contains(got["p"].Detail, "is placed") {
+		t.Errorf("prefetch status %+v", got)
+	}
+
+	// A prefetch of the placed version waits for the placement, and one
+	// that left the list is no longer reported.
+	l.SetPrefetch([]contract.PrefetchModel{pf("p", "aa", 10)})
+	for l.prefetchOne(ctx) {
+	}
+	if s := l.PrefetchStatus(ctx); len(s) != 0 {
+		t.Errorf("prefetch status %+v, want none: p is on disk from its placement", s)
+	}
+}

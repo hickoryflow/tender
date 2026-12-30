@@ -233,7 +233,8 @@ func (n *Node) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
+	go func() { defer wg.Done(); n.loop.RunPrefetch(ctx) }()
 	go func() { defer wg.Done(); n.placementWorker(ctx) }()
 	go func() { defer wg.Done(); n.eventSender(ctx) }()
 
@@ -311,6 +312,8 @@ func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 		PoolRanks:        n.loop.PoolRanks(ctx),
 	}
 	hb.Hardware.CPUPercent = n.cpu.percent(ctx)
+	hb.Hardware.DiskLimitMB = n.cfg.DiskLimitMB
+	hb.Prefetch = n.loop.PrefetchStatus(ctx)
 	for i := range hb.ModelsLoaded {
 		hb.ModelsLoaded[i].InFlight = n.proxy.ModelQueueDepth(hb.ModelsLoaded[i].Model)
 	}
@@ -362,6 +365,7 @@ func (n *Node) heartbeat(ctx context.Context, wg *sync.WaitGroup) {
 		n.log.Info("node: Roundhouse reachable again")
 	}
 	n.kickEvents()
+	n.loop.SetPrefetch(reply.Prefetch)
 	if n.cfg.Updater != nil {
 		n.cfg.Updater.Healthy()
 		n.maybeUpdate(ctx, wg, reply)

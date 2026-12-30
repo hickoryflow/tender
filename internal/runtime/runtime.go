@@ -120,6 +120,34 @@ func DeleteModelFiles(dir, model string) (freed int64, found bool, err error) {
 	return freed, found, nil
 }
 
+// DeletePartialFiles deletes model's partial downloads and unpacks in the
+// model directory dir, in any runtime's layout, and leaves its complete
+// files, of whichever version, alone (contract 1.23.0's prefetch).
+func DeletePartialFiles(dir, model string) error {
+	for _, seg := range strings.Split(model, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.ContainsAny(seg, `\:`) {
+			return fmt.Errorf("bad model name %q", model)
+		}
+	}
+	base := strings.ReplaceAll(model, "/", "--")
+	dl := filepath.Join(dir, ".downloads")
+	var paths []string
+	for _, p := range []string{filepath.Join(dir, base+".gguf"), filepath.Join(dl, base+".gguf.tar"), filepath.Join(dl, base+".tar")} {
+		paths = append(paths, p+".part", p+".part.pieces")
+	}
+	// A complete archive in .downloads waits only to be unpacked.
+	paths = append(paths, filepath.Join(dl, base+".gguf.tar"), filepath.Join(dl, base+".tar"), filepath.Join(dir, ".tmp-"+base))
+	for _, p := range paths {
+		if parent := filepath.Dir(p); parent != filepath.Clean(dir) && parent != filepath.Clean(dl) {
+			return fmt.Errorf("bad model name %q", model)
+		}
+		if err := os.RemoveAll(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Reachable reports whether peer answers from the local link address. It
 // opens a TCP connection to port 9 (discard), which nothing on a pool member
 // serves: a refusal comes from the peer, so it proves the peer is up and
