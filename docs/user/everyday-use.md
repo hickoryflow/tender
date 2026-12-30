@@ -32,6 +32,8 @@ On a computer with an NVIDIA graphics card, the **CUDA** line says whether its d
 
 On Linux, the **Temperature** line shows how hot the processor and the NVIDIA graphics card are right now. Roundhouse graphs the same numbers. Macs don't show one, and on Windows (WSL) only the graphics card shows.
 
+On a computer with an NVIDIA graphics card, the **GPU power** line shows how much power the graphics card draws right now, in watts. It counts the graphics card only, not the whole computer. On a DGX Spark it reads low, a few watts when idle, because it covers only the graphics part of the chip. Roundhouse graphs it too. Macs don't show one.
+
 Under each warn or FAIL line is a **Fix:** line that says what to do. Tender never installs graphics card drivers for you, so some fixes are steps you take yourself. When you're done, run `sudo tender doctor` again to check.
 
 `tender join` runs the same checks before it connects. If one fails, it stops and your join code stays unused, so you can fix the problem and paste the same line again.

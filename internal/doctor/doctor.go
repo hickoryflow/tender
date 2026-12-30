@@ -83,6 +83,9 @@ func Run(in Input) []Check {
 	if t := temperatures(hw); t != "" {
 		cs = append(cs, pass("Temperature", t))
 	}
+	if w := hw.GPUPowerW; w != nil {
+		cs = append(cs, pass("GPU power", fmt.Sprintf("%.1f W", *w)))
+	}
 	var win *windows
 	if wsl {
 		win = readWindows()

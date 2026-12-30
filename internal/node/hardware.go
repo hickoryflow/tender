@@ -39,7 +39,7 @@ func ReadHardware(modelDir string) contract.Hardware {
 	}
 	if hw.Accelerator == "nvidia" {
 		hw.GPUMemoryTotalMB, hw.GPUMemoryFreeMB = NvidiaMemory()
-		hw.GPUUtilizationPercent, hw.GPUTemperatureC = nvidiaLoad()
+		hw.GPUUtilizationPercent, hw.GPUTemperatureC, hw.GPUPowerW = nvidiaLoad()
 		hw.GPUName = nvidiaName()
 		hw.GPUComputeCapability = nvidia.ComputeCapability()
 		hw.GPUDriverVersion, hw.GPUCUDAVersion = nvidia.Driver()
@@ -148,36 +148,51 @@ func nvidiaName() string {
 	return name
 }
 
-// nvidiaLoad returns utilization.gpu averaged over the GPUs nvidia-smi lists
-// and the hottest temperature.gpu (contract 1.20.0), each nil when no GPU
-// reports it. The rest of this comment is about utilization:
-// it averages utilization.gpu over the GPUs nvidia-smi lists,
-// or returns nil when nvidia-smi is missing or reports none.
-func nvidiaLoad() (util, temp *int) {
+// nvidiaLoad returns utilization.gpu averaged over the GPUs nvidia-smi lists,
+// the hottest temperature.gpu (contract 1.20.0) and power.draw summed over
+// every GPU (contract 1.25.0), from one nvidia-smi call. Utilization and
+// temperature are nil when no GPU reports them; power is nil when any GPU
+// doesn't, since a partial sum would read low.
+func nvidiaLoad() (util, temp *int, power *float64) {
 	smi := nvidia.SMI()
 	if smi == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
-	out, err := exec.Command(smi, "--query-gpu=utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits").Output()
+	out, err := exec.Command(smi, "--query-gpu=utilization.gpu,temperature.gpu,power.draw", "--format=csv,noheader,nounits").Output()
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	sum, n := 0, 0
+	watts, powered, gpus := 0.0, 0, 0
 	for _, line := range strings.Split(string(out), "\n") {
-		u, t, _ := strings.Cut(line, ",")
-		if v, err := strconv.Atoi(strings.TrimSpace(u)); err == nil && v >= 0 && v <= 100 {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		gpus++
+		f := strings.Split(line, ",")
+		for len(f) < 3 {
+			f = append(f, "")
+		}
+		// "[N/A]" or "[Not Supported]" fails to parse and is skipped.
+		if v, err := strconv.Atoi(strings.TrimSpace(f[0])); err == nil && v >= 0 && v <= 100 {
 			sum, n = sum+v, n+1
 		}
-		// "[N/A]" or "[Not Supported]" fails Atoi and is skipped.
-		if v, err := strconv.Atoi(strings.TrimSpace(t)); err == nil && v >= -50 && v <= 150 && (temp == nil || v > *temp) {
+		if v, err := strconv.Atoi(strings.TrimSpace(f[1])); err == nil && v >= -50 && v <= 150 && (temp == nil || v > *temp) {
 			temp = &v
+		}
+		if v, err := strconv.ParseFloat(strings.TrimSpace(f[2]), 64); err == nil && v >= 0 {
+			watts, powered = watts+v, powered+1
 		}
 	}
 	if n > 0 {
 		avg := sum / n
 		util = &avg
 	}
-	return util, temp
+	if gpus > 0 && powered == gpus && watts <= 10000 {
+		w := math.Round(watts*10) / 10
+		power = &w
+	}
+	return util, temp, power
 }
 
 // cpuTemperature is the hottest CPU or SoC sensor under sys (/sys), in whole
