@@ -53,6 +53,7 @@ func TestCheckModel(t *testing.T) {
 		{"core file outside the core", "12.1", with(func(m *contract.PlacedModel) { m.Flare.CoreFile = "../x.safetensors" }), false},
 		{"publisher as a flag", "12.1", with(func(m *contract.PlacedModel) { m.Flare.Publisher = "--host" }), false},
 		{"layer split", "12.1", with(func(m *contract.PlacedModel) { p := *head; p.Split = "layer"; m.Pool = &p }), false},
+		{"no rdma devices", "12.1", with(func(m *contract.PlacedModel) { p := *head; p.RDMADevices = nil; m.Pool = &p }), false},
 		{"tensor_split", "12.1", with(func(m *contract.PlacedModel) { p := *head; p.TensorSplit = []float64{1, 1}; m.Pool = &p }), false},
 		// The amd64 build has no RoCE.
 		{"tensor pool", "12.1", with(func(m *contract.PlacedModel) { m.Pool = head }), runtime.GOARCH == "arm64"},
@@ -96,6 +97,7 @@ func TestServerArgs(t *testing.T) {
 			[]string{"--deployment", "gb10-tp2-cluster"},
 			[]string{"--embedding-table-storage", "disk", "--embedding-table-cache-size", "1G"},
 			[]string{"--memory-limit", "100000M"},
+			[]string{"--offline"},
 		) {
 			if !has(args, w...) {
 				t.Errorf("%s: args lack %q: %q", c.name, w, args)

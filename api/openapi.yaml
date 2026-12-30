@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.23.0
+  version: 1.24.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -437,7 +437,7 @@ components:
             port: {type: integer, minimum: 1024, maximum: 65535, description: "The pool's rendezvous port, the same on every member: the head's --master-port for vllm, the worker's RPC port for llamacpp"}
             interface: {type: string, pattern: '^[A-Za-z0-9_.-]{1,15}$', description: "This node's link interface for socket traffic (NCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME), from its links"}
             address: {type: string, format: ipv4, description: "This node's IPv4 address on the link, without prefix length"}
-            rdma_devices: {type: array, items: {type: string, pattern: '^[A-Za-z0-9_.-]+$'}, description: "RDMA devices for runtime data (NCCL_IB_HCA); absent or empty means sockets only"}
+            rdma_devices: {type: array, items: {type: string, pattern: '^[A-Za-z0-9_.-]+$'}, description: "RDMA devices for runtime data (NCCL_IB_HCA); absent or empty means sockets only. flare has no sockets transport: a flare pool needs at least one device, and Tender rejects one without"}
             peers:
               type: array
               minItems: 1

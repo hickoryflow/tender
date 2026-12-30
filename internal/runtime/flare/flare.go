@@ -121,7 +121,7 @@ var (
 // CheckModel refuses a placement flare can't run here, so the placement loop
 // rejects it before anything changes: no flare settings, values that would
 // reach flare's command line unchecked, a GPU flare doesn't support, or a
-// pool flare can't form.
+// pool flare can't form, such as one without RDMA devices.
 func (a *Adapter) CheckModel(m contract.PlacedModel) error {
 	f := m.Flare
 	switch {
@@ -146,6 +146,8 @@ func (a *Adapter) CheckModel(m contract.PlacedModel) error {
 			return fmt.Errorf("model %s: flare pools need the arm64 build, which has RoCE", m.Model)
 		case p.Split != "tensor" || len(p.TensorSplit) > 0:
 			return fmt.Errorf("model %s: flare pools split tensors evenly, so split must be tensor without tensor_split", m.Model)
+		case len(p.RDMADevices) == 0:
+			return fmt.Errorf("model %s: flare pools need the direct link's RDMA devices (pool.rdma_devices); flare has no sockets transport", m.Model)
 		}
 	}
 	return nil
@@ -272,7 +274,8 @@ func (a *Adapter) Download(ctx context.Context, m contract.PlacedModel, progress
 func (a *Adapter) home() string { return filepath.Join(a.cfg.StateDir, "flare", "home") }
 
 // serverArgs is the `flare run` command line for one rank. Every rank keeps
-// Engram and PLE tables on disk with a 1 GiB cache, as Roundhouse counts them.
+// Engram and PLE tables on disk with a 1 GiB cache, as Roundhouse counts them,
+// and stays offline: Tender has already downloaded the core.
 // The head (or a single node) serves the API on 127.0.0.1 and doesn't
 // advertise it; a pool rank starts prestaged, so the head never streams the
 // core to its peers.
@@ -288,6 +291,7 @@ func serverArgs(core, config, home, model string, port int, m contract.PlacedMod
 		"--deployment", f.Deployment,
 		"--embedding-table-storage", "disk",
 		"--embedding-table-cache-size", "1G",
+		"--offline",
 	}
 	if m.MemoryMB > 0 {
 		args = append(args, "--memory-limit", strconv.FormatInt(m.MemoryMB, 10)+"M")

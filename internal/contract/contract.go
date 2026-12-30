@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.23.0"
+const ContractVersion = "1.24.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
