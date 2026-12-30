@@ -99,7 +99,8 @@ type model struct {
 	fp4Path    string
 	flashinfer *bool
 	// speculating: the runtime started with the spec's speculative_config.
-	speculating bool
+	// specOff: it failed to start with it and runs without it.
+	speculating, specOff bool
 }
 
 // New returns a loop whose applied version is the one in the state file.
@@ -436,7 +437,8 @@ func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) erro
 	}
 	l.mu.Unlock()
 
-	// A failed model is removed and added again, so a new placement retries it.
+	// A failed model is removed and added again, so a new placement retries
+	// it. So is one running without the speculation it was placed with.
 	want := map[string]contract.PlacedModel{}
 	var add []contract.PlacedModel
 	for _, m := range p.Models {
@@ -444,13 +446,13 @@ func (l *Loop) apply(ctx context.Context, p contract.Placement, check bool) erro
 			continue
 		}
 		want[m.Model] = m
-		if c, ok := cur[m.Model]; !ok || c.state == contract.StateFailed || !same(c.spec, m) {
+		if c, ok := cur[m.Model]; !ok || c.state == contract.StateFailed || c.specOff || !same(c.spec, m) {
 			add = append(add, m)
 		}
 	}
 	var remove []string
 	for name, c := range cur {
-		if w, ok := want[name]; !ok || c.state == contract.StateFailed || !same(c.spec, w) {
+		if w, ok := want[name]; !ok || c.state == contract.StateFailed || c.specOff || !same(c.spec, w) {
 			remove = append(remove, name)
 		}
 	}
@@ -737,25 +739,40 @@ func (l *Loop) add(ctx context.Context, m contract.PlacedModel) error {
 	l.models[m.Model] = &model{spec: m, state: contract.StateLoading}
 	l.mu.Unlock()
 	err := l.bringUp(ctx, m)
+	retried := false
 	if err != nil && ctx.Err() == nil && m.SpeculativeConfig != nil {
-		// Speculation is an optimization: a model that fails to start with
-		// it runs once more without it, and the spec stays as placed, so
-		// the same placement doesn't reload it.
+		// Speculation is an optimization, so a model that fails to start
+		// with it tries once without it. Only when that start succeeds is
+		// speculation to blame: then it stays off until the next placement
+		// version, which reloads the model to try it again (apply). When it
+		// fails too, the model fails with the first error, as without the
+		// retry.
+		retried = true
 		if ad := l.adapters[m.Runtime]; ad != nil {
 			_ = ad.Unload(context.Background(), m.Model)
 		}
-		detail := err.Error()
-		if r := []rune(detail); len(r) > 1000 {
-			detail = string(r[:1000]) + "…"
-		}
-		l.cfg.Logger.Warn("placement: starting without speculation", "model", m.Model, "error", err)
-		l.report(contract.Event{Type: contract.EventSpeculationDisabled, Model: m.Model, Runtime: m.Runtime, Detail: detail})
+		l.cfg.Logger.Warn("placement: start with speculation failed, trying without", "model", m.Model, "error", err)
 		l.mu.Lock()
 		l.models[m.Model].state = contract.StateLoading
 		l.mu.Unlock()
 		plain := m
 		plain.SpeculativeConfig = nil
-		err = l.bringUp(ctx, plain)
+		perr := l.bringUp(ctx, plain)
+		if perr == nil {
+			l.mu.Lock()
+			l.models[m.Model].specOff = true
+			l.mu.Unlock()
+			sc := m.SpeculativeConfig
+			detail := fmt.Sprintf("vLLM failed to start with speculative_config %s %d, and started without it, so speculation is off until the next placement version: %v",
+				sc.Method, sc.NumSpeculativeTokens, err)
+			if r := []rune(detail); len(r) > 1500 {
+				detail = string(r[:1500]) + "…"
+			}
+			l.cfg.Logger.Warn("placement: speculation disabled", "model", m.Model, "error", err)
+			l.report(contract.Event{Type: contract.EventSpeculationDisabled, Model: m.Model, Runtime: m.Runtime, Detail: detail})
+			return nil
+		}
+		l.cfg.Logger.Warn("placement: start without speculation failed too", "model", m.Model, "error", perr)
 	}
 	if err == nil {
 		return nil
@@ -765,7 +782,9 @@ func (l *Loop) add(ctx context.Context, m contract.PlacedModel) error {
 	}
 	l.mu.Lock()
 	mm := l.models[m.Model]
-	already := mm.state == contract.StateFailed // the runtime gave up while loading
+	// The runtime gave up while loading and reported it, unless the retry
+	// without speculation ran: then the model's error is the first start's.
+	already := mm.state == contract.StateFailed && !retried
 	mm.state = contract.StateFailed
 	l.mu.Unlock()
 	if !already {

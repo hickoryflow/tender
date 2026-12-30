@@ -2,6 +2,7 @@ package placement
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -356,14 +357,30 @@ func (noDrain) DrainModel(string)                  {}
 func (noDrain) ResumeModel(string)                 {}
 func (noDrain) Wait(context.Context, string) error { return nil }
 
-// A vLLM model that fails to start with its speculative_config runs without
-// it instead of failing, says why with speculation_disabled, and the same
-// placement doesn't reload it.
+// A vLLM model that fails to start with its speculative_config but starts
+// without it runs without it, says why with speculation_disabled, and tries
+// speculation again on the next placement version. When it fails without
+// speculation too, speculation isn't blamed: the model fails with the first
+// error.
 func TestSpeculationFallback(t *testing.T) {
 	ctx := context.Background()
 	fake := runtimetest.New(contract.VLLM)
-	fake.RefuseSpeculation = true
 	defer fake.Close()
+	var starts []string // each Load attempt: model, then "+spec" or "plain"
+	refuse := map[string]string{"q": "spec", "r": "all"}
+	fake.Refuse = func(m contract.PlacedModel) error {
+		spec := m.SpeculativeConfig != nil
+		starts = append(starts, m.Model+map[bool]string{true: "+spec", false: " plain"}[spec])
+		switch {
+		case refuse[m.Model] == "all" && spec:
+			return fmt.Errorf("fake: %s out of memory", m.Model)
+		case refuse[m.Model] == "all":
+			return fmt.Errorf("fake: %s still out of memory", m.Model)
+		case refuse[m.Model] == "spec" && spec:
+			return fmt.Errorf("fake: %s has no draft head", m.Model)
+		}
+		return nil
+	}
 	var events []contract.Event
 	l := New(Config{
 		Adapters:  []runtime.Adapter{fake},
@@ -371,28 +388,49 @@ func TestSpeculationFallback(t *testing.T) {
 		State:     &state.State{}, StateFile: filepath.Join(t.TempDir(), "state.json"),
 		Report: func(e contract.Event) { events = append(events, e) }, Drainer: noDrain{},
 	})
-	m := contract.PlacedModel{Model: "q", Runtime: contract.VLLM, RuntimeVersion: "v1", SHA256: "ab", SizeMB: 10, MemoryMB: 60,
-		SpeculativeConfig: &contract.SpeculativeConfig{Method: "mtp", NumSpeculativeTokens: 2}}
-	for v := int64(1); v <= 2; v++ {
-		if err := l.Apply(ctx, contract.Placement{Version: v, Models: []contract.PlacedModel{m}}); err != nil {
+	sc := &contract.SpeculativeConfig{Method: "mtp", NumSpeculativeTokens: 2}
+	q := contract.PlacedModel{Model: "q", Runtime: contract.VLLM, RuntimeVersion: "v1", SHA256: "ab", SizeMB: 10, MemoryMB: 60, SpeculativeConfig: sc}
+	r := q
+	r.Model = "r"
+	apply := func(v int64, ms ...contract.PlacedModel) {
+		t.Helper()
+		starts, events = nil, nil
+		if err := l.Apply(ctx, contract.Placement{Version: v, Models: ms}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := l.Loaded(); len(got) != 1 || got[0].State != contract.StateReady {
-		t.Fatalf("models_loaded = %+v, want q ready", got)
-	}
-	var types []contract.EventType
-	for _, e := range events {
-		types = append(types, e.Type)
-		if e.Type == contract.EventSpeculationDisabled && !strings.Contains(e.Detail, "no draft head") {
-			t.Errorf("speculation_disabled detail %q lacks the reason", e.Detail)
+	find := func(typ contract.EventType, model string) *contract.Event {
+		for i, e := range events {
+			if e.Type == typ && e.Model == model {
+				return &events[i]
+			}
 		}
+		return nil
 	}
-	if slices.Contains(types, contract.EventFailed) || slices.Index(types, contract.EventSpeculationDisabled) > slices.Index(types, contract.EventReady) ||
-		!slices.Contains(types, contract.EventSpeculationDisabled) {
-		t.Errorf("events %v, want speculation_disabled before ready and no failure", types)
+
+	apply(1, q, r)
+	if got := strings.Join(starts, ","); got != "q+spec,q plain,r+spec,r plain" {
+		t.Errorf("v1 starts %s", got)
 	}
-	if loads := slices.DeleteFunc(fake.Calls(), func(c string) bool { return !strings.HasPrefix(c, "load ") && !strings.HasPrefix(c, "refuse ") }); strings.Join(loads, ",") != "refuse q,load q" {
-		t.Errorf("load calls %v, want one refused start and one plain start, and no reload for the same placement", loads)
+	if e := find(contract.EventSpeculationDisabled, "q"); e == nil || !strings.Contains(e.Detail, "no draft head") || find(contract.EventFailed, "q") != nil {
+		t.Errorf("q: speculation_disabled %+v, want it with the reason and no failure; events %+v", e, events)
+	}
+	if e := find(contract.EventFailed, "r"); e == nil || !strings.Contains(e.Detail, "fake: r out of memory") || find(contract.EventSpeculationDisabled, "r") != nil {
+		t.Errorf("r: failed %+v, want the first start's error and no speculation_disabled; events %+v", e, events)
+	}
+	if got := l.Loaded(); len(got) != 2 || got[0].State != contract.StateReady || got[1].State != contract.StateFailed {
+		t.Errorf("models_loaded = %+v, want q ready and r failed", got)
+	}
+
+	// The next placement version tries speculation again, here successfully.
+	refuse = map[string]string{}
+	apply(2, q)
+	if got := strings.Join(starts, ","); got != "q+spec" {
+		t.Errorf("v2 starts %s, want q started again with speculation", got)
+	}
+	// A model running with its speculation stays as it is.
+	apply(3, q)
+	if len(starts) != 0 {
+		t.Errorf("v3 starts %v, want none", starts)
 	}
 }
