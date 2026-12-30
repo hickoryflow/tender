@@ -100,6 +100,26 @@ func InstallVenv(ctx context.Context, client *http.Client, dir string, pipArgs .
 	return nil
 }
 
+// PipInstall runs `uv pip install pipArgs...` into an existing install's
+// venv, such as to add packages an older install lacks, with InstallVenv's
+// pinned uv, and deletes uv's download cache afterwards.
+func PipInstall(ctx context.Context, dir string, pipArgs ...string) error {
+	cmd := exec.CommandContext(ctx, filepath.Join(dir, "bin", "uv"),
+		append([]string{"pip", "install", "--python", filepath.Join(dir, "venv", "bin", "python")}, pipArgs...)...)
+	cmd.Env = append(cleanEnv(),
+		"UV_CACHE_DIR="+filepath.Join(dir, "uv-cache"),
+		"UV_PYTHON_INSTALL_DIR="+filepath.Join(dir, "python"),
+		"UV_NO_CONFIG=1",
+	)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	os.RemoveAll(filepath.Join(dir, "uv-cache"))
+	if err != nil {
+		return fmt.Errorf("uv pip: %v: %s", err, tail(out))
+	}
+	return nil
+}
+
 // Python runs code with the install's Python in isolated mode and returns its
 // trimmed standard output.
 func Python(ctx context.Context, dir, code string) (string, error) {

@@ -295,6 +295,43 @@ func serverArgs(modelDir, tokenizer string, m contract.PlacedModel, port int, gp
 	return args
 }
 
+// audioPackages are vLLM's audio extras (extras_require["audio"] in its
+// setup.py). Transcription needs them and a plain vllm install lacks them.
+var audioPackages = []string{"av", "scipy", "soundfile", "soxr", "mistral_common[audio]"}
+
+// ensureAudio adds the audio extras to an install that lacks them, at the
+// first load of a speech-to-text model, the way installCompat fixes older
+// installs.
+func ensureAudio(ctx context.Context, dir string) error {
+	if _, err := pyrt.Python(ctx, dir, "import av, scipy, soundfile, soxr"); err == nil {
+		return nil
+	}
+	if err := pyrt.PipInstall(ctx, dir, audioPackages...); err != nil {
+		return fmt.Errorf("install the audio extras: %w", err)
+	}
+	return nil
+}
+
+// realtimeArgs picks Qwen3-ASR's realtime class, which vLLM never chooses
+// from config.json, so the same model also serves /v1/realtime; the class
+// still serves /v1/audio/transcriptions. Other speech models need nothing.
+func realtimeArgs(m contract.PlacedModel, modelDir string) []string {
+	if m.Task != contract.TaskTranscription {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(modelDir, "config.json"))
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		Architectures []string `json:"architectures"`
+	}
+	if json.Unmarshal(b, &cfg) != nil || !slices.Equal(cfg.Architectures, []string{"Qwen3ASRForConditionalGeneration"}) {
+		return nil
+	}
+	return []string{"--hf-overrides", `{"architectures":["Qwen3ASRRealtimeGeneration"]}`}
+}
+
 // reasoningParsers035 are the reasoning parser names vLLM 0.35.0 registers,
 // from _REASONING_PARSERS_TO_REGISTER in vllm/reasoning/__init__.py. builds
 // holds each version's list.
@@ -419,6 +456,11 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	if err := a.installCompat(ctx, dir, marker); err != nil {
 		return err
 	}
+	if m.Task == contract.TaskTranscription {
+		if err := ensureAudio(ctx, dir); err != nil {
+			return fmt.Errorf("vllm: %w", err)
+		}
+	}
 	modelDir, err := a.models.Ready(m.Model)
 	if err != nil {
 		return fmt.Errorf("vllm: %w", err)
@@ -475,7 +517,7 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	build := func(port int) (supervise.Spec, error) {
 		spec := supervise.Spec{
 			Path: filepath.Join(dir, "venv", "bin", "vllm"),
-			Args: serverArgs(modelDir, tokenizer, m, port, gpuUtil),
+			Args: append(serverArgs(modelDir, tokenizer, m, port, gpuUtil), realtimeArgs(m, modelDir)...),
 			Env:  env,
 			Dir:  tmp,
 		}

@@ -12,6 +12,8 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -78,14 +80,16 @@ func newFixture(t *testing.T, handler http.HandlerFunc) *fixture {
 	f.proxy = New(Config{
 		NodeID:        nodeID,
 		RoundhouseKey: pub,
-		Lookup: func(model string) (string, contract.RuntimeName, bool) {
+		Lookup: func(model string) (string, contract.RuntimeName, string, bool) {
 			switch {
 			case model == "missing":
-				return "", "", false
+				return "", "", "", false
+			case strings.HasPrefix(model, "asr"):
+				return rt.URL, contract.VLLM, contract.TaskTranscription, true
 			case strings.HasPrefix(model, "vllm"):
-				return rt.URL, contract.VLLM, true
+				return rt.URL, contract.VLLM, "", true
 			}
-			return rt.URL, contract.LlamaCpp, true
+			return rt.URL, contract.LlamaCpp, "", true
 		},
 		Generated: func(model string, n int) {
 			f.genMu.Lock()
@@ -610,5 +614,96 @@ func TestGeneratedTokens(t *testing.T) {
 		if got := f.generated(model); got != want {
 			t.Errorf("%s: generated %d, want %d", model, got, want)
 		}
+	}
+}
+
+// A transcription model (contract 1.26.0) is reached only on its two paths,
+// routed by the multipart model field or the realtime model query, each
+// checked against the token; the realtime WebSocket is relayed both ways.
+func TestTranscription(t *testing.T) {
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("runtime received the Authorization header")
+		}
+		if r.URL.Path == PathRealtime {
+			w.Header().Set("Upgrade", "websocket")
+			w.Header().Set("Connection", "Upgrade")
+			w.WriteHeader(http.StatusSwitchingProtocols)
+			conn, brw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			line, _ := brw.ReadString('\n')
+			brw.WriteString("echo " + line)
+			brw.Flush()
+			return
+		}
+		io.Copy(io.Discard, r.Body)
+		io.WriteString(w, `{"text":"hi"}`)
+	})
+	form := func(model string, pad int) (string, string) {
+		var b bytes.Buffer
+		mw := multipart.NewWriter(&b)
+		fw, _ := mw.CreateFormFile("file", "a.wav") // the file comes first
+		fw.Write(make([]byte, pad))
+		mw.WriteField("model", model)
+		mw.Close()
+		return b.String(), mw.FormDataContentType()
+	}
+	post := func(path, tokenModel, model string, pad int) int {
+		body, ct := form(model, pad)
+		req := f.request(context.Background(), path, f.token(validClaims(tokenModel)), body)
+		req.Header.Set("Content-Type", ct)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, c := range []struct {
+		name               string
+		path, token, model string
+		pad, want          int
+	}{
+		{"transcribes", PathTranscriptions, "asr", "asr", 1000, 200},
+		{"token for another model", PathTranscriptions, "other", "asr", 1000, 401},
+		{"chat model", PathTranscriptions, "qwen", "qwen", 1000, 404},
+		{"over 25 MB", PathTranscriptions, "asr", "asr", MaxAudioBytes, 413},
+	} {
+		if got := post(c.path, c.token, c.model, c.pad); got != c.want {
+			t.Errorf("%s: status %d, want %d", c.name, got, c.want)
+		}
+	}
+	if resp, _ := f.do(PathChatCompletions, f.token(validClaims("asr")), `{"model":"asr"}`); resp.StatusCode != 404 {
+		t.Errorf("chat on a transcription model: status %d, want 404", resp.StatusCode)
+	}
+
+	upgrade := func(token, model string) (string, net.Conn) {
+		conn, err := net.Dial("tcp", strings.TrimPrefix(f.server.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(conn, "GET %s?model=%s HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAuthorization: Bearer %s\r\n\r\n", PathRealtime, model, token)
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		status, _ := bufio.NewReader(conn).ReadString('\n')
+		return status, conn
+	}
+	if status, conn := upgrade(f.token(validClaims("other")), "asr"); !strings.Contains(status, " 401 ") {
+		t.Errorf("realtime with another model's token: %q", status)
+	} else {
+		conn.Close()
+	}
+	status, conn := upgrade(f.token(validClaims("asr")), "asr")
+	defer conn.Close()
+	if !strings.Contains(status, " 101 ") {
+		t.Fatalf("realtime upgrade: %q", status)
+	}
+	io.WriteString(conn, "frame\n")
+	all, _ := io.ReadAll(conn)
+	if !strings.HasSuffix(string(all), "echo frame\n") {
+		t.Errorf("relay returned %q", all)
 	}
 }

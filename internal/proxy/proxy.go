@@ -1,8 +1,11 @@
 // Package proxy is Tender's inference proxy, the node's one network port.
 //
-// It serves POST /v1/chat/completions and POST /v1/embeddings. Each request
+// It serves POST /v1/chat/completions and POST /v1/embeddings, and for a
+// model placed with task transcription (contract 1.26.0) only POST
+// /v1/audio/transcriptions and the GET /v1/realtime WebSocket. Each request
 // must carry a Roundhouse-signed EdDSA JWT (see VerifyToken) whose model claim
-// matches the body's model. The proxy routes the request by model to the local
+// matches the body's model: the JSON model, the multipart model field, or
+// for /v1/realtime the model query parameter. The proxy routes the request by model to the local
 // runtime's base URL from Lookup and passes the reply through unbuffered,
 // flushing after every write, so server-sent events reach Roundhouse as the
 // runtime produces them. When the caller disconnects, the upstream request is
@@ -16,7 +19,10 @@
 //
 // The proxy never logs prompt or response content; it logs one lifecycle line
 // per request (path, model, status, duration, no_store, jti). It holds bodies
-// in memory only and writes nothing to disk for any request.
+// in memory only and writes nothing to disk for any request. It reads a
+// transcription upload's model field with multipart.Reader over those bytes,
+// never ParseMultipartForm, which spools large files to disk. A realtime
+// WebSocket is relayed frame for frame and never read.
 //
 // For a no_store request it also adds "cache_prompt": false to the JSON body
 // it forwards. llama.cpp's server reads that field on /v1/chat/completions and
@@ -47,6 +53,8 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -63,15 +71,20 @@ import (
 const (
 	PathChatCompletions = "/v1/chat/completions"
 	PathEmbeddings      = "/v1/embeddings"
+	PathTranscriptions  = "/v1/audio/transcriptions"
+	PathRealtime        = "/v1/realtime"
 )
+
+// MaxAudioBytes caps a transcription upload, as contract 1.26.0 says.
+const MaxAudioBytes = 25 << 20
 
 // DefaultMaxBodyBytes caps a request body when Config.MaxBodyBytes is zero.
 const DefaultMaxBodyBytes = 64 << 20
 
 // Lookup returns the local OpenAI-compatible base URL serving model, such as
-// http://127.0.0.1:41001, and the runtime behind it, or ok=false when no
-// runtime serves it.
-type Lookup func(model string) (baseURL string, rt contract.RuntimeName, ok bool)
+// http://127.0.0.1:41001, the runtime behind it and the placement's task, or
+// ok=false when no runtime serves it.
+type Lookup func(model string) (baseURL string, rt contract.RuntimeName, task string, ok bool)
 
 // Config configures a Proxy. NodeID, RoundhouseKey and Lookup are required.
 type Config struct {
@@ -165,7 +178,7 @@ func New(cfg Config) *Proxy {
 				return nil
 			}
 			switch {
-			case f.path == PathEmbeddings:
+			case f.path == PathEmbeddings || f.path == PathTranscriptions:
 				resp.Header.Set("X-Tender-Duration-Ms", strconv.FormatFloat(float64(time.Since(f.at))/1e6, 'f', 1, 64))
 			case f.stream && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream"):
 				r := newTimingsReader(resp.Body, f.at, time.Now, f.stripUsage)
@@ -297,12 +310,17 @@ func (p *Proxy) release(model string) {
 
 // ServeHTTP handles one inference request.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != PathChatCompletions && r.URL.Path != PathEmbeddings {
+	method := http.MethodPost
+	switch r.URL.Path {
+	case PathChatCompletions, PathEmbeddings, PathTranscriptions:
+	case PathRealtime:
+		method = http.MethodGet
+	default:
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
+	if r.Method != method {
+		w.Header().Set("Allow", method)
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
@@ -332,16 +350,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	claims = c
 
-	body, err := io.ReadAll(http.MaxBytesReader(sw, r.Body, p.cfg.MaxBodyBytes))
-	if err != nil {
-		var tooBig *http.MaxBytesError
-		if errors.As(err, &tooBig) {
-			writeError(sw, http.StatusRequestEntityTooLarge, "request body too large")
-		} else {
-			writeError(sw, http.StatusBadRequest, "could not read request body")
-		}
-		return
-	}
+	transcribe := r.URL.Path == PathTranscriptions || r.URL.Path == PathRealtime
+	var body []byte
 	var head struct {
 		Model         string `json:"model"`
 		Stream        bool   `json:"stream"`
@@ -349,18 +359,52 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			IncludeUsage bool `json:"include_usage"`
 		} `json:"stream_options"`
 	}
-	if err := json.Unmarshal(body, &head); err != nil || head.Model == "" {
-		writeError(sw, http.StatusBadRequest, "body must be a JSON object with a model")
-		return
+	if r.URL.Path == PathRealtime {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			writeError(sw, http.StatusBadRequest, "expected a WebSocket upgrade")
+			return
+		}
+		if head.Model = r.URL.Query().Get("model"); head.Model == "" {
+			writeError(sw, http.StatusBadRequest, "the model query parameter is required")
+			return
+		}
+	} else {
+		limit := p.cfg.MaxBodyBytes
+		if transcribe {
+			limit = min(limit, MaxAudioBytes)
+		}
+		body, err = io.ReadAll(http.MaxBytesReader(sw, r.Body, limit))
+		if err != nil {
+			var tooBig *http.MaxBytesError
+			if errors.As(err, &tooBig) {
+				writeError(sw, http.StatusRequestEntityTooLarge, "request body too large")
+			} else {
+				writeError(sw, http.StatusBadRequest, "could not read request body")
+			}
+			return
+		}
+		if transcribe {
+			if head.Model = formModel(r.Header.Get("Content-Type"), body); head.Model == "" {
+				writeError(sw, http.StatusBadRequest, "body must be multipart/form-data with a model field")
+				return
+			}
+		} else if err := json.Unmarshal(body, &head); err != nil || head.Model == "" {
+			writeError(sw, http.StatusBadRequest, "body must be a JSON object with a model")
+			return
+		}
 	}
 	if head.Model != claims.Model {
 		sw.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 		writeError(sw, http.StatusUnauthorized, "token is for another model")
 		return
 	}
-	base, rt, ok := p.cfg.Lookup(claims.Model)
+	base, rt, task, ok := p.cfg.Lookup(claims.Model)
 	if !ok {
 		writeError(sw, http.StatusNotFound, "model not loaded on this node")
+		return
+	}
+	if transcribe != (task == contract.TaskTranscription) {
+		writeError(sw, http.StatusNotFound, "model does not serve "+r.URL.Path)
 		return
 	}
 	target, err := url.Parse(base)
@@ -373,7 +417,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// requests are left as they are.
 	fw := &forward{path: r.URL.Path, model: claims.Model, stream: r.URL.Path == PathChatCompletions && head.Stream}
 	fw.stripUsage = fw.stream && !head.StreamOptions.IncludeUsage && (rt == contract.VLLM || rt == contract.MLX)
-	if claims.NoStore || p.cfg.Rewrite != nil || fw.stripUsage {
+	if !transcribe && (claims.NoStore || p.cfg.Rewrite != nil || fw.stripUsage) {
 		if body, err = p.rewrite(claims, body, fw.stripUsage); err != nil {
 			writeError(sw, http.StatusBadRequest, "body must be a JSON object with a model")
 			return
@@ -384,16 +428,42 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A deferred release still runs when ReverseProxy aborts a broken stream
-	// by panicking with http.ErrAbortHandler.
+	// by panicking with http.ErrAbortHandler. A realtime session counts until
+	// either side closes it.
 	defer p.release(claims.Model)
 
 	fw.at = time.Now()
 	ctx := context.WithValue(r.Context(), targetKey{}, target)
 	r = r.WithContext(context.WithValue(ctx, forwardKey{}, fw))
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.ContentLength = int64(len(body))
-	r.Header.Del("Content-Length")
+	if body != nil {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+		r.Header.Del("Content-Length")
+	}
 	p.rp.ServeHTTP(sw, r)
+}
+
+// formModel returns the model field of a multipart/form-data body, or "".
+// It reads the parts from memory, so nothing reaches the disk.
+func formModel(contentType string, body []byte) string {
+	mt, params, err := mime.ParseMediaType(contentType)
+	if err != nil || mt != "multipart/form-data" {
+		return ""
+	}
+	mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	for {
+		part, err := mr.NextPart()
+		if err != nil {
+			return ""
+		}
+		if part.FormName() == "model" {
+			b, err := io.ReadAll(io.LimitReader(part, 1024))
+			if err != nil {
+				return ""
+			}
+			return string(b)
+		}
+	}
 }
 
 // rewrite applies Config.Rewrite to a JSON object, for a no_store request

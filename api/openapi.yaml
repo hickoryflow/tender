@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.25.0
+  version: 1.26.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -151,6 +151,38 @@ paths:
           description: The runtime's reply
           headers:
             X-Tender-Duration-Ms: {description: "Contract 1.13.0 and later: milliseconds, with one decimal, from the proxy forwarding the request to the runtime's response headers", schema: {type: string}}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/audio/transcriptions:
+    post:
+      operationId: audioTranscriptions
+      summary: "Contract 1.26.0 and later: OpenAI audio transcriptions, passed through to the runtime (served by Tender's proxy) for a model placed with task transcription"
+      security: [{inferenceToken: []}]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: {type: object, required: [model, file], properties: {model: {type: string}, file: {type: string, format: binary}, stream: {type: boolean}}}
+      responses:
+        '200':
+          description: "The runtime's reply: JSON, or text/event-stream of transcription.chunk events when stream is true. The proxy holds the upload in memory only, never writes or logs the audio or the text, and refuses a body over 25 MB with 413"
+          headers:
+            X-Tender-Duration-Ms: {description: "Milliseconds, with one decimal, from the proxy forwarding the request to the runtime's response headers", schema: {type: string}}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/realtime:
+    get:
+      operationId: realtime
+      summary: "Contract 1.26.0 and later: vLLM's realtime transcription WebSocket, passed through to the runtime (served by Tender's proxy) for a model placed with task transcription"
+      description: "The caller sends a WebSocket upgrade with the inference token in Authorization and the model in the model query parameter, which must match the token's model claim. Tender then relays frames both ways unchanged until either side closes: PCM16 16 kHz mono audio in input_audio_buffer.append events, transcription.delta and transcription.done events out. The token is checked once, at the upgrade, and a draining proxy refuses new upgrades with 503 and lets open sessions finish"
+      security: [{inferenceToken: []}]
+      parameters:
+        - {name: model, in: query, required: true, schema: {type: string}}
+      responses:
+        '101': {description: Switching Protocols; the connection is now a WebSocket to the runtime}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
@@ -417,6 +449,7 @@ components:
         tool_call_parser: {type: string, pattern: '^[a-z0-9][a-z0-9_-]*$', description: "Contract 1.16.0 and later, vllm models only, like reasoning_parser: the tool call parser vLLM extracts tool calls with. Tender starts vLLM with --enable-auto-tool-choice --tool-call-parser <name>; absent means neither flag, and a chat with tools then gets the raw tool-call markup as content. It must be a name the placed runtime_version of vLLM registers (_TOOL_PARSERS_TO_REGISTER in vllm/tool_parsers/__init__.py; 0.36.0 adds ergo and qwen4 to 0.35.0's); any other rejects the placement with placement_rejected naming the model. A change reloads the model. Other runtimes ignore it"}
         speculative_config: {type: object, additionalProperties: false, required: [method, num_speculative_tokens], properties: {method: {type: string, enum: [mtp]}, num_speculative_tokens: {type: integer, minimum: 1, maximum: 8}}, description: "Contract 1.21.0 and later, vllm models only: passed as --speculative-config with this object as JSON. mtp uses the checkpoint's own multi-token-prediction head. Roundhouse counts the draft's memory in memory_mb. If vLLM fails to start with it, Tender starts the model once more without speculation and reports a speculation_disabled event with the reason, instead of failing the placement. A change reloads the model. Absent means no speculation. Other runtimes ignore it"}
         kv_cache_dtype: {type: string, enum: [auto, fp8], description: "Contract 1.21.0 and later, vllm models only: passed as --kv-cache-dtype. Absent means auto. A change reloads the model. Other runtimes ignore it"}
+        task: {type: string, enum: [transcription], description: "Contract 1.26.0 and later, vllm models only: what the model serves. Absent means chat or embeddings, as before. transcription: a speech-to-text model such as Qwen/Qwen3-ASR-1.7B. Tender installs vLLM with its audio extras, serves the model on POST /v1/audio/transcriptions and GET /v1/realtime only (chat and embeddings requests for it get 404), and checks readiness with one second of silence through /v1/audio/transcriptions instead of the test prompt, so its ready event has no tokens_per_second. Tender rejects it on other runtimes and on a pool"}
         pool:
           type: object
           description: |

@@ -12,6 +12,7 @@
 | `POST /api/nodes/{id}/events` | Tender to Roundhouse | Reports downloads, loads, unloads, drains, rejections and failures |
 | `DELETE /api/nodes/{id}` | Tender to Roundhouse | Removes the node on `tender leave`, the same as an admin revoke. A repeat call gets 401 because the key is gone, which Tender treats as already removed |
 | `POST /v1/chat/completions`, `POST /v1/embeddings` | Roundhouse to Tender's proxy | OpenAI-format inference, passed through to the runtime. Since contract 1.13.0 a streamed chat reply gains a `: tender-timings {...}` SSE comment before `data: [DONE]`, and an embeddings reply an `X-Tender-Duration-Ms` header |
+| `POST /v1/audio/transcriptions`, `GET /v1/realtime` | Roundhouse to Tender's proxy | Since contract 1.26.0, speech to text for a model placed with `task: transcription`: a multipart upload of up to 25 MB routed by its `model` field, and vLLM's realtime WebSocket routed by `?model=`, with the token checked at the upgrade. Such a model serves nothing else |
 
 ## Authentication
 

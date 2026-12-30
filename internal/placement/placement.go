@@ -13,10 +13,12 @@ package placement
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"reflect"
@@ -263,20 +265,21 @@ func noDownload(m contract.PlacedModel) bool {
 // Endpoint is the proxy's lookup: the local base URL of a model that is ready
 // or draining. A draining model stays routable so the proxy can answer 503
 // for it while its running requests finish.
-func (l *Loop) Endpoint(name string) (string, contract.RuntimeName, bool) {
+func (l *Loop) Endpoint(name string) (string, contract.RuntimeName, string, bool) {
 	l.mu.Lock()
 	m := l.models[name]
 	ok := m != nil && (m.state == contract.StateReady || m.state == contract.StateDraining) && !isWorker(m.spec)
 	var ad runtime.Adapter
+	task := ""
 	if ok {
-		ad = l.adapters[m.spec.Runtime]
+		ad, task = l.adapters[m.spec.Runtime], m.spec.Task
 	}
 	l.mu.Unlock()
 	if ad == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	base, ok := ad.Endpoint(name)
-	return base, ad.Name(), ok
+	return base, ad.Name(), task, ok
 }
 
 // ModelCrashed records that a model's runtime process exited and is being
@@ -621,6 +624,9 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 		if m.Flare != nil && m.Runtime != contract.Flare {
 			return fmt.Sprintf("model %s has flare settings but runs on %s", m.Model, m.Runtime), m.Model
 		}
+		if m.Task != "" && (m.Task != contract.TaskTranscription || m.Runtime != contract.VLLM || m.Pool != nil) {
+			return fmt.Sprintf("model %s has task %q, which Tender serves only as transcription on vllm without a pool", m.Model, m.Task), m.Model
+		}
 		if m.Pool != nil && m.Runtime == contract.MLX {
 			return fmt.Sprintf("model %s is pooled across nodes on %s, which pools only llamacpp, vllm and flare", m.Model, m.Runtime), m.Model
 		}
@@ -867,7 +873,7 @@ func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
 		l.cfg.Logger.Info("placement: pool worker running", "model", m.Model, "rank", m.Pool.Rank)
 		return nil
 	}
-	tps, err := l.testPrompt(ctx, ad, m.Model)
+	tps, err := l.testPrompt(ctx, ad, m)
 	if err != nil {
 		return withLogTail(err, logPath, logStart)
 	}
@@ -937,11 +943,16 @@ func (l *Loop) waitHealthy(ctx context.Context, ad runtime.Adapter, name string)
 // in timings, which leaves out prompt processing, and otherwise divides the
 // completion tokens by the wall time. Nothing from the reply is logged.
 // An embedding model cannot generate text, so it gets one tiny embeddings
-// request instead and reports 0 tokens per second.
-func (l *Loop) testPrompt(ctx context.Context, ad runtime.Adapter, name string) (float64, error) {
+// request instead, and a speech-to-text model one second of silence; both
+// report 0 tokens per second.
+func (l *Loop) testPrompt(ctx context.Context, ad runtime.Adapter, m contract.PlacedModel) (float64, error) {
+	name := m.Model
 	base, ok := ad.Endpoint(name)
 	if !ok {
 		return 0, fmt.Errorf("test prompt: model has no endpoint")
+	}
+	if m.Task == contract.TaskTranscription {
+		return 0, l.testTranscription(ctx, base, name)
 	}
 	if e, ok := ad.(interface{ Embedding(model string) bool }); ok && e.Embedding(name) {
 		return 0, l.testEmbedding(ctx, base, name)
@@ -1017,6 +1028,53 @@ func (l *Loop) testEmbedding(ctx context.Context, base, name string) error {
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
 		return fmt.Errorf("test embedding: reply holds no embedding")
+	}
+	return nil
+}
+
+// testTranscription sends one second of 16 kHz silence as a WAV file straight
+// to the runtime's /v1/audio/transcriptions and checks that the reply has a
+// text field. Silence may transcribe to "", which counts.
+func (l *Loop) testTranscription(ctx context.Context, base, name string) error {
+	const rate, size = 16000, 16000 * 2 // one second of mono 16-bit samples
+	wav := make([]byte, 44+size)
+	le := binary.LittleEndian
+	copy(wav[0:], "RIFF")
+	le.PutUint32(wav[4:], 36+size)
+	copy(wav[8:], "WAVEfmt ")
+	le.PutUint32(wav[16:], 16)
+	le.PutUint16(wav[20:], 1) // PCM
+	le.PutUint16(wav[22:], 1) // mono
+	le.PutUint32(wav[24:], rate)
+	le.PutUint32(wav[28:], rate*2)
+	le.PutUint16(wav[32:], 2)
+	le.PutUint16(wav[34:], 16)
+	copy(wav[36:], "data")
+	le.PutUint32(wav[40:], size)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	mw.WriteField("model", name)
+	fw, _ := mw.CreateFormFile("file", "silence.wav")
+	fw.Write(wav)
+	mw.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/audio/transcriptions", &body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := l.cfg.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("test transcription: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("test transcription: runtime replied %s", resp.Status)
+	}
+	var out struct {
+		Text *string `json:"text"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.Text == nil {
+		return fmt.Errorf("test transcription: reply holds no text")
 	}
 	return nil
 }
