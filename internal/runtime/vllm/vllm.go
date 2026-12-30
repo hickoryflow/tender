@@ -6,7 +6,9 @@ package vllm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"os"
@@ -278,6 +280,13 @@ func serverArgs(modelDir, tokenizer string, m contract.PlacedModel, port int, gp
 	if tokenizer != "" {
 		args = append(args, "--tokenizer", tokenizer)
 	}
+	if sc := m.SpeculativeConfig; sc != nil {
+		b, _ := json.Marshal(sc)
+		args = append(args, "--speculative-config", string(b))
+	}
+	if m.KVCacheDType != "" {
+		args = append(args, "--kv-cache-dtype", m.KVCacheDType)
+	}
 	return args
 }
 
@@ -313,6 +322,12 @@ func (a *Adapter) CheckModel(m contract.PlacedModel) error {
 	}
 	if m.TokenizerMode != "" && !slices.Contains(b.tokenizerModes, m.TokenizerMode) {
 		return fmt.Errorf("model %s asks for tokenizer mode %q, which vLLM %s does not have without remote code", m.Model, m.TokenizerMode, m.RuntimeVersion)
+	}
+	if sc := m.SpeculativeConfig; sc != nil && (sc.Method != "mtp" || sc.NumSpeculativeTokens < 1 || sc.NumSpeculativeTokens > 8) {
+		return fmt.Errorf("model %s asks for speculative decoding %s with %d tokens, which Tender does not pass to vLLM", m.Model, sc.Method, sc.NumSpeculativeTokens)
+	}
+	if m.KVCacheDType != "" && m.KVCacheDType != "auto" && m.KVCacheDType != "fp8" {
+		return fmt.Errorf("model %s asks for KV cache dtype %q", m.Model, m.KVCacheDType)
 	}
 	if m.Tokenizer != "" && !tokenizerPath.MatchString(m.Tokenizer) {
 		return fmt.Errorf("model %s asks for tokenizer %q, which is not a directory inside the model", m.Model, m.Tokenizer)
@@ -646,4 +661,77 @@ func maxNumSeqs(accel string, gpuMB int64, gpuName, cc string, world int) int {
 		return 1024
 	}
 	return 256
+}
+
+// engineStart marks the start of one vLLM run in its log, which keeps the
+// output of earlier runs.
+const engineStart = "Initializing a V1 LLM engine"
+
+// RuntimeInfo reads how vLLM started m from its log (contract 1.21.0): the
+// FP4 path ("native", "marlin", or "" for a model that isn't FP4 or when the
+// log doesn't say) and, on CUDA, whether FlashInfer's kernels are enabled.
+func (a *Adapter) RuntimeInfo(model string) (fp4Path string, flashinfer *bool) {
+	b, err := os.ReadFile(a.LogFile(model))
+	if err != nil {
+		return "", nil
+	}
+	return startupInfo(string(b), a.accelerator() == "cuda")
+}
+
+func startupInfo(log string, cuda bool) (fp4Path string, flashinfer *bool) {
+	if i := strings.LastIndex(log, engineStart); i >= 0 {
+		log = log[i:]
+	} else {
+		return "", nil
+	}
+	engine, _, _ := strings.Cut(log, "\n")
+	switch {
+	case strings.Contains(log, "leveraging the Marlin kernel"):
+		fp4Path = "marlin"
+	case strings.Contains(strings.ToLower(engine), "fp4"):
+		fp4Path = "native"
+	}
+	if cuda {
+		on := !strings.Contains(log, "FlashInfer kernels are disabled")
+		flashinfer = &on
+	}
+	return fp4Path, flashinfer
+}
+
+// AcceptanceRate is the draft acceptance rate vLLM last logged for model's
+// current run, as a fraction (contract 1.21.0). It reads only the log's end.
+func (a *Adapter) AcceptanceRate(model string) (float64, bool) {
+	f, err := os.Open(a.LogFile(model))
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, false
+	}
+	const tail = 256 << 10
+	start := max(fi.Size()-tail, 0)
+	b, err := io.ReadAll(io.NewSectionReader(f, start, tail))
+	if err != nil {
+		return 0, false
+	}
+	return acceptanceRate(string(b))
+}
+
+func acceptanceRate(log string) (float64, bool) {
+	if i := strings.LastIndex(log, engineStart); i >= 0 {
+		log = log[i:]
+	}
+	const marker = "Avg Draft acceptance rate: "
+	i := strings.LastIndex(log, marker)
+	if i < 0 {
+		return 0, false
+	}
+	v, _, _ := strings.Cut(log[i+len(marker):], "%")
+	pct, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || !(pct >= 0 && pct <= 100) { // also nan, when nothing was drafted
+		return 0, false
+	}
+	return pct / 100, true
 }

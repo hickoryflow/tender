@@ -96,6 +96,10 @@ type model struct {
 	restarting bool  // a ready model whose runtime crashed and is coming back
 	generated  int64 // completion tokens served since this load began
 	slots      int   // requests the runtime runs at once; 0 when unknown
+	fp4Path    string
+	flashinfer *bool
+	// speculating: the runtime started with the spec's speculative_config.
+	speculating bool
 }
 
 // New returns a loop whose applied version is the one in the state file.
@@ -140,16 +144,32 @@ func (l *Loop) Handled() int64 {
 // Loaded lists the placed models and their state, for the heartbeat.
 func (l *Loop) Loaded() []contract.LoadedModel {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	out := []contract.LoadedModel{}
+	var speculating []int
 	for name, m := range l.models {
 		if isWorker(m.spec) {
 			continue // a worker serves no requests, so nothing may route to it
 		}
+		if m.speculating && m.state == contract.StateReady {
+			speculating = append(speculating, len(out))
+		}
 		out = append(out, contract.LoadedModel{
 			Model: name, Runtime: m.spec.Runtime, Context: m.spec.Context,
 			TokensPerSecond: m.tps, State: m.state, GeneratedTokensTotal: m.generated, Slots: m.slots,
+			FP4Path: m.fp4Path, FlashInfer: m.flashinfer,
 		})
+	}
+	l.mu.Unlock()
+	// The acceptance rate changes while the model serves, so it is read
+	// from the runtime's log each time, outside the lock.
+	for _, i := range speculating {
+		if ar, ok := l.adapters[out[i].Runtime].(interface {
+			AcceptanceRate(model string) (float64, bool)
+		}); ok {
+			if r, ok := ar.AcceptanceRate(out[i].Model); ok {
+				out[i].SpeculativeAcceptanceRate = &r
+			}
+		}
 	}
 	slices.SortFunc(out, func(a, b contract.LoadedModel) int { return strings.Compare(a.Model, b.Model) })
 	return out
@@ -504,7 +524,7 @@ func same(a, b contract.PlacedModel) bool {
 		strings.EqualFold(a.SHA256, b.SHA256) && a.Context == b.Context &&
 		a.ReasoningParser == b.ReasoningParser && reflect.DeepEqual(a.Pool, b.Pool) &&
 		a.TokenizerMode == b.TokenizerMode && a.Tokenizer == b.Tokenizer && strings.EqualFold(a.TokenizerSHA256, b.TokenizerSHA256) &&
-		a.ToolCallParser == b.ToolCallParser &&
+		a.ToolCallParser == b.ToolCallParser && reflect.DeepEqual(a.SpeculativeConfig, b.SpeculativeConfig) && a.KVCacheDType == b.KVCacheDType &&
 		reflect.DeepEqual(a.Flare, b.Flare)
 }
 
@@ -717,6 +737,26 @@ func (l *Loop) add(ctx context.Context, m contract.PlacedModel) error {
 	l.models[m.Model] = &model{spec: m, state: contract.StateLoading}
 	l.mu.Unlock()
 	err := l.bringUp(ctx, m)
+	if err != nil && ctx.Err() == nil && m.SpeculativeConfig != nil {
+		// Speculation is an optimization: a model that fails to start with
+		// it runs once more without it, and the spec stays as placed, so
+		// the same placement doesn't reload it.
+		if ad := l.adapters[m.Runtime]; ad != nil {
+			_ = ad.Unload(context.Background(), m.Model)
+		}
+		detail := err.Error()
+		if r := []rune(detail); len(r) > 1000 {
+			detail = string(r[:1000]) + "…"
+		}
+		l.cfg.Logger.Warn("placement: starting without speculation", "model", m.Model, "error", err)
+		l.report(contract.Event{Type: contract.EventSpeculationDisabled, Model: m.Model, Runtime: m.Runtime, Detail: detail})
+		l.mu.Lock()
+		l.models[m.Model].state = contract.StateLoading
+		l.mu.Unlock()
+		plain := m
+		plain.SpeculativeConfig = nil
+		err = l.bringUp(ctx, plain)
+	}
 	if err == nil {
 		return nil
 	}
@@ -807,9 +847,16 @@ func (l *Loop) bringUp(ctx context.Context, m contract.PlacedModel) error {
 			slots = n
 		}
 	}
+	fp4Path, flashinfer := "", (*bool)(nil)
+	if ri, ok := ad.(interface {
+		RuntimeInfo(model string) (string, *bool)
+	}); ok {
+		fp4Path, flashinfer = ri.RuntimeInfo(m.Model)
+	}
 	l.mu.Lock()
 	mm := l.models[m.Model]
 	mm.state, mm.tps, mm.slots = contract.StateReady, tps, slots
+	mm.fp4Path, mm.flashinfer, mm.speculating = fp4Path, flashinfer, m.SpeculativeConfig != nil
 	l.mu.Unlock()
 	l.report(contract.Event{Type: contract.EventReady, Model: m.Model, Runtime: m.Runtime, TokensPerSecond: tps})
 	l.cfg.Logger.Info("placement: ready", "model", m.Model, "tokens_per_second", tps)

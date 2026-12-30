@@ -355,3 +355,44 @@ type noDrain struct{}
 func (noDrain) DrainModel(string)                  {}
 func (noDrain) ResumeModel(string)                 {}
 func (noDrain) Wait(context.Context, string) error { return nil }
+
+// A vLLM model that fails to start with its speculative_config runs without
+// it instead of failing, says why with speculation_disabled, and the same
+// placement doesn't reload it.
+func TestSpeculationFallback(t *testing.T) {
+	ctx := context.Background()
+	fake := runtimetest.New(contract.VLLM)
+	fake.RefuseSpeculation = true
+	defer fake.Close()
+	var events []contract.Event
+	l := New(Config{
+		Adapters:  []runtime.Adapter{fake},
+		Resources: func() Resources { return Resources{MemTotalMB: 1 << 20, MemFreeMB: 1 << 20, DiskFreeMB: 1 << 20} },
+		State:     &state.State{}, StateFile: filepath.Join(t.TempDir(), "state.json"),
+		Report: func(e contract.Event) { events = append(events, e) }, Drainer: noDrain{},
+	})
+	m := contract.PlacedModel{Model: "q", Runtime: contract.VLLM, RuntimeVersion: "v1", SHA256: "ab", SizeMB: 10, MemoryMB: 60,
+		SpeculativeConfig: &contract.SpeculativeConfig{Method: "mtp", NumSpeculativeTokens: 2}}
+	for v := int64(1); v <= 2; v++ {
+		if err := l.Apply(ctx, contract.Placement{Version: v, Models: []contract.PlacedModel{m}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := l.Loaded(); len(got) != 1 || got[0].State != contract.StateReady {
+		t.Fatalf("models_loaded = %+v, want q ready", got)
+	}
+	var types []contract.EventType
+	for _, e := range events {
+		types = append(types, e.Type)
+		if e.Type == contract.EventSpeculationDisabled && !strings.Contains(e.Detail, "no draft head") {
+			t.Errorf("speculation_disabled detail %q lacks the reason", e.Detail)
+		}
+	}
+	if slices.Contains(types, contract.EventFailed) || slices.Index(types, contract.EventSpeculationDisabled) > slices.Index(types, contract.EventReady) ||
+		!slices.Contains(types, contract.EventSpeculationDisabled) {
+		t.Errorf("events %v, want speculation_disabled before ready and no failure", types)
+	}
+	if loads := slices.DeleteFunc(fake.Calls(), func(c string) bool { return !strings.HasPrefix(c, "load ") && !strings.HasPrefix(c, "refuse ") }); strings.Join(loads, ",") != "refuse q,load q" {
+		t.Errorf("load calls %v, want one refused start and one plain start, and no reload for the same placement", loads)
+	}
+}

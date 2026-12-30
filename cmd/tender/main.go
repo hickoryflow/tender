@@ -493,6 +493,22 @@ func status(args []string) error {
 	}
 	for _, m := range s.Models {
 		fmt.Printf("Model:      %s (%s, %s, %.1f tokens/s)\n", m.Model, m.Runtime, m.State, m.TokensPerSecond)
+		var notes []string
+		switch m.FP4Path {
+		case "native":
+			notes = append(notes, "FP4 runs natively on the GPU")
+		case "marlin":
+			notes = append(notes, "FP4 runs through Marlin (weights only, slower)")
+		}
+		if m.FlashInfer != nil {
+			notes = append(notes, map[bool]string{true: "FlashInfer on", false: "FlashInfer off"}[*m.FlashInfer])
+		}
+		if r := m.SpeculativeAcceptanceRate; r != nil {
+			notes = append(notes, fmt.Sprintf("speculation accepts %.0f%% of drafts", *r*100))
+		}
+		if len(notes) > 0 {
+			fmt.Printf("            %s\n", strings.Join(notes, ", "))
+		}
 	}
 	for _, r := range s.PoolRanks {
 		link := "peer not reachable over the direct link"

@@ -5,7 +5,7 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.20.0"
+const ContractVersion = "1.21.0"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -138,6 +138,10 @@ type LoadedModel struct {
 	// the proxy's requests for this model not yet finished.
 	Slots    int `json:"slots,omitempty"`
 	InFlight int `json:"in_flight"`
+	// Contract 1.21.0, vllm only: read from the model's vLLM log.
+	SpeculativeAcceptanceRate *float64 `json:"speculative_acceptance_rate,omitempty"`
+	FP4Path                   string   `json:"fp4_path,omitempty"` // native or marlin
+	FlashInfer                *bool    `json:"flashinfer,omitempty"`
 }
 
 type HeartbeatReply struct {
@@ -195,6 +199,10 @@ type PlacedModel struct {
 	// ToolCallParser is vLLM's --tool-call-parser, with
 	// --enable-auto-tool-choice (contract 1.16.0).
 	ToolCallParser string `json:"tool_call_parser,omitempty"`
+	// SpeculativeConfig is vLLM's --speculative-config and KVCacheDType its
+	// --kv-cache-dtype (contract 1.21.0).
+	SpeculativeConfig *SpeculativeConfig `json:"speculative_config,omitempty"`
+	KVCacheDType      string             `json:"kv_cache_dtype,omitempty"`
 	// Pool is set when this node runs one rank of a model pooled across nodes.
 	Pool *Pool `json:"pool,omitempty"`
 	// Flare is set on flare models only.
@@ -250,7 +258,16 @@ const (
 	EventPlacementApplied  EventType = "placement_applied"
 	EventFilesDeleted      EventType = "files_deleted"
 	EventDeleteSkipped     EventType = "delete_skipped"
+	// EventSpeculationDisabled: vLLM failed to start with speculative_config,
+	// so the model runs without it (contract 1.21.0).
+	EventSpeculationDisabled EventType = "speculation_disabled"
 )
+
+// SpeculativeConfig is a placement's speculative decoding (contract 1.21.0).
+type SpeculativeConfig struct {
+	Method               string `json:"method"` // mtp
+	NumSpeculativeTokens int    `json:"num_speculative_tokens"`
+}
 
 type Event struct {
 	Type             EventType   `json:"type"`

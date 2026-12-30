@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.20.0
+  version: 1.21.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -300,6 +300,9 @@ components:
               generated_tokens_total: {type: integer, minimum: 0, description: "Contract 1.17.0 and later: completion tokens this model has generated since it loaded, counted as streamed tokens pass and corrected upward by the final usage, so it never goes down while the model stays loaded. It starts again from 0 when the model or Tender restarts. Only the head of a pooled model sends it. Roundhouse takes the rate from the change between heartbeats and reads a decrease as a restart"}
               slots: {type: integer, minimum: 1, description: "Contract 1.19.0 and later: how many requests this model runs at once before its runtime queues the rest. llamacpp: total_slots from llama-server's GET /props. vllm: how many requests of the full context length its KV cache holds at once, as vLLM logs at startup (\"Maximum concurrency for N tokens per request\"), rounded down, at least 1 and at most --max-num-seqs. mlx: 1. Only the head of a pooled model sends it. Absent when Tender can't tell"}
               in_flight: {type: integer, minimum: 0, description: "Contract 1.19.0 and later: requests for this model the proxy has admitted and not yet finished, running or queued in the runtime, when the heartbeat was built. queue_depth is their sum over all models"}
+              speculative_acceptance_rate: {type: number, minimum: 0, maximum: 1, description: "Contract 1.21.0 and later, vllm only: the draft acceptance rate vLLM last logged for this model, when speculation is on. Absent otherwise"}
+              fp4_path: {type: string, enum: [native, marlin], description: "Contract 1.21.0 and later, vllm only: how vLLM runs this model's FP4 weights, read from its startup log. Absent for non-FP4 models"}
+              flashinfer: {type: boolean, description: "Contract 1.21.0 and later, vllm only: whether vLLM started with FlashInfer kernels enabled"}
               state: {type: string, enum: [loading, ready, draining, failed]}
         queue_depth: {type: integer, minimum: 0}
         placement_version: {type: integer, minimum: 0, description: The placement version the node has applied}
@@ -381,6 +384,8 @@ components:
         tokenizer_source: {type: string, format: uri, description: "Contract 1.18.0 and later, vllm models only, always with tokenizer and tokenizer_sha256: a short-lived signed link into Roundhouse's model cache to an uncompressed tar of a tokenizer folder the model's own files lack, the folder's contents at the archive's top level, regular files and directories only, as in a vllm source. Roundhouse sends it for a version cached before its repo's tokenizer folder was fetched, so adding the folder never changes source or sha256 and the node keeps the model's files. Tender downloads it, checks tokenizer_sha256, unpacks it into a directory of its own beside the model's files, never inside them, and passes that directory as --tokenizer instead of tokenizer inside the model directory. delete_files removes it with the model's files. A change to tokenizer_sha256 reloads the model; a new link with the same tokenizer_sha256 downloads nothing. Absent: tokenizer is inside the model's files, as in 1.16.0"}
         tokenizer_sha256: {type: string, pattern: '^[0-9a-f]{64}$', description: "Contract 1.18.0 and later: hex SHA-256 of the tar at tokenizer_source. Required with tokenizer_source"}
         tool_call_parser: {type: string, pattern: '^[a-z0-9][a-z0-9_-]*$', description: "Contract 1.16.0 and later, vllm models only, like reasoning_parser: the tool call parser vLLM extracts tool calls with. Tender starts vLLM with --enable-auto-tool-choice --tool-call-parser <name>; absent means neither flag, and a chat with tools then gets the raw tool-call markup as content. It must be a name the placed runtime_version of vLLM registers (_TOOL_PARSERS_TO_REGISTER in vllm/tool_parsers/__init__.py; 0.36.0 adds ergo and qwen4 to 0.35.0's); any other rejects the placement with placement_rejected naming the model. A change reloads the model. Other runtimes ignore it"}
+        speculative_config: {type: object, additionalProperties: false, required: [method, num_speculative_tokens], properties: {method: {type: string, enum: [mtp]}, num_speculative_tokens: {type: integer, minimum: 1, maximum: 8}}, description: "Contract 1.21.0 and later, vllm models only: passed as --speculative-config with this object as JSON. mtp uses the checkpoint's own multi-token-prediction head. Roundhouse counts the draft's memory in memory_mb. If vLLM fails to start with it, Tender starts the model once more without speculation and reports a speculation_disabled event with the reason, instead of failing the placement. A change reloads the model. Absent means no speculation. Other runtimes ignore it"}
+        kv_cache_dtype: {type: string, enum: [auto, fp8], description: "Contract 1.21.0 and later, vllm models only: passed as --kv-cache-dtype. Absent means auto. A change reloads the model. Other runtimes ignore it"}
         pool:
           type: object
           description: |
@@ -426,7 +431,7 @@ components:
       properties:
         type:
           type: string
-          enum: [download_progress, runtime_installed, loaded, ready, draining, unloaded, failed, placement_rejected, placement_applied, files_deleted, delete_skipped]
+          enum: [download_progress, runtime_installed, loaded, ready, draining, unloaded, failed, placement_rejected, placement_applied, files_deleted, delete_skipped, speculation_disabled]
         at: {type: string, format: date-time}
         model: {type: string}
         runtime: {$ref: '#/components/schemas/RuntimeName'}

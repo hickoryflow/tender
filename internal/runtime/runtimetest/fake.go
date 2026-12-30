@@ -27,6 +27,10 @@ type Fake struct {
 	calls     []string // "install vX", "download m", "load m", "unload m"
 	gate      chan struct{}
 	inflight  map[string]int
+
+	// RefuseSpeculation makes Load fail for a model placed with a
+	// speculative_config, like vLLM without a usable draft.
+	RefuseSpeculation bool
 }
 
 // New returns a fake runtime named name with nothing installed or on disk.
@@ -160,6 +164,10 @@ func (f *Fake) Load(ctx context.Context, m contract.PlacedModel) error {
 	defer f.mu.Unlock()
 	if f.servers[m.Model] != nil {
 		return nil
+	}
+	if f.RefuseSpeculation && m.SpeculativeConfig != nil {
+		f.calls = append(f.calls, "refuse "+m.Model)
+		return fmt.Errorf("fake: %s has no draft head", m.Model)
 	}
 	// A llama.cpp pool worker gets its tensors from the head, not the disk.
 	if _, ok := f.disk[m.Model]; !ok && (m.Pool == nil || m.Pool.Role != contract.PoolWorker) {
