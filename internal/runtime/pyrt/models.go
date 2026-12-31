@@ -58,14 +58,24 @@ func (s Models) Ready(model string) (string, error) {
 	return dir, s.check(dir)
 }
 
-// checkModelDir checks for the files every runtime needs to load a model.
+// checkModelDir checks for the files every runtime needs to load a model:
+// Hugging Face format (config.json, tokenizer_config.json, *.safetensors) or
+// Mistral format (params.json, tekken.json, consolidated*.safetensors), such
+// as Voxtral, which vLLM detects from those files.
 func checkModelDir(dir string) error {
+	has := func(pattern string) bool {
+		m, _ := filepath.Glob(filepath.Join(dir, pattern))
+		return len(m) > 0
+	}
+	if has("params.json") && has("tekken.json") && has("consolidated*.safetensors") {
+		return nil
+	}
 	for _, f := range []string{"config.json", "tokenizer_config.json"} {
-		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
-			return fmt.Errorf("model directory %s has no %s", filepath.Base(dir), f)
+		if !has(f) {
+			return fmt.Errorf("model directory %s has no %s (or params.json, tekken.json and consolidated*.safetensors for a Mistral-format model)", filepath.Base(dir), f)
 		}
 	}
-	if w, _ := filepath.Glob(filepath.Join(dir, "*.safetensors")); len(w) == 0 {
+	if !has("*.safetensors") {
 		return fmt.Errorf("model directory %s has no *.safetensors weights", filepath.Base(dir))
 	}
 	return nil

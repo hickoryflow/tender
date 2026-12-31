@@ -312,24 +312,45 @@ func ensureAudio(ctx context.Context, dir string) error {
 	return nil
 }
 
-// realtimeArgs picks Qwen3-ASR's realtime class, which vLLM never chooses
-// from config.json, so the same model also serves /v1/realtime; the class
-// still serves /v1/audio/transcriptions. Other speech models need nothing.
-func realtimeArgs(m contract.PlacedModel, modelDir string) []string {
-	if m.Task != contract.TaskTranscription {
-		return nil
+// formatArgs are the flags a model needs from its own files, so Roundhouse
+// sends no flag for them:
+//   - A Mistral-format directory (params.json, tekken.json and
+//     consolidated*.safetensors, without tokenizer_config.json), such as
+//     Voxtral, loads in Mistral format. Its config.json, if any, names the
+//     Transformers class, not vLLM's.
+//   - Qwen3-ASR as a speech model gets its realtime class, which vLLM never
+//     picks from config.json, so one model also serves /v1/realtime; the
+//     class still serves /v1/audio/transcriptions.
+//   - Voxtral Realtime on CUDA pins piecewise CUDA graphs, as its model card
+//     does: it refuses full graphs for mixed batches, which some of vLLM's
+//     optimizations switch the default to. env gets the card's
+//     VLLM_DISABLE_COMPILE_CACHE=1 with it.
+func formatArgs(m contract.PlacedModel, modelDir string, cuda bool) (args, env []string) {
+	has := func(pattern string) bool {
+		f, _ := filepath.Glob(filepath.Join(modelDir, pattern))
+		return len(f) > 0
 	}
-	b, err := os.ReadFile(filepath.Join(modelDir, "config.json"))
-	if err != nil {
-		return nil
+	mistral := has("params.json") && has("tekken.json") && has("consolidated*.safetensors") && !has("tokenizer_config.json")
+	if mistral {
+		if m.TokenizerMode == "" {
+			args = append(args, "--tokenizer-mode", "mistral")
+		}
+		args = append(args, "--config-format", "mistral", "--load-format", "mistral")
 	}
 	var cfg struct {
 		Architectures []string `json:"architectures"`
 	}
-	if json.Unmarshal(b, &cfg) != nil || !slices.Equal(cfg.Architectures, []string{"Qwen3ASRForConditionalGeneration"}) {
-		return nil
+	if b, err := os.ReadFile(filepath.Join(modelDir, "config.json")); err == nil {
+		json.Unmarshal(b, &cfg)
 	}
-	return []string{"--hf-overrides", `{"architectures":["Qwen3ASRRealtimeGeneration"]}`}
+	switch {
+	case m.Task == contract.TaskTranscription && slices.Equal(cfg.Architectures, []string{"Qwen3ASRForConditionalGeneration"}):
+		args = append(args, "--hf-overrides", `{"architectures":["Qwen3ASRRealtimeGeneration"]}`)
+	case cuda && mistral && slices.ContainsFunc(cfg.Architectures, func(a string) bool { return strings.HasPrefix(a, "VoxtralRealtime") }):
+		args = append(args, "--compilation-config", `{"cudagraph_mode":"PIECEWISE"}`)
+		env = append(env, "VLLM_DISABLE_COMPILE_CACHE=1")
+	}
+	return args, env
 }
 
 // reasoningParsers035 are the reasoning parser names vLLM 0.35.0 registers,
@@ -513,11 +534,13 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	if marker.Accelerator == "cuda" {
 		env = withLib(env, a.compatLib(builds[m.RuntimeVersion].cuda))
 	}
+	extraArgs, extraEnv := formatArgs(m, modelDir, marker.Accelerator == "cuda")
+	env = append(env, extraEnv...)
 	p := m.Pool
 	build := func(port int) (supervise.Spec, error) {
 		spec := supervise.Spec{
 			Path: filepath.Join(dir, "venv", "bin", "vllm"),
-			Args: append(serverArgs(modelDir, tokenizer, m, port, gpuUtil), realtimeArgs(m, modelDir)...),
+			Args: append(serverArgs(modelDir, tokenizer, m, port, gpuUtil), extraArgs...),
 			Env:  env,
 			Dir:  tmp,
 		}
