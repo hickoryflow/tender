@@ -337,20 +337,42 @@ func formatArgs(m contract.PlacedModel, modelDir string, cuda bool) (args, env [
 		}
 		args = append(args, "--config-format", "mistral", "--load-format", "mistral")
 	}
+	archs := architectures(modelDir)
+	switch {
+	case m.Task == contract.TaskTranscription && slices.Equal(archs, []string{"Qwen3ASRForConditionalGeneration"}):
+		args = append(args, "--hf-overrides", `{"architectures":["Qwen3ASRRealtimeGeneration"]}`)
+	case cuda && mistral && voxtralRealtime(archs):
+		args = append(args, "--compilation-config", `{"cudagraph_mode":"PIECEWISE"}`)
+		env = append(env, "VLLM_DISABLE_COMPILE_CACHE=1")
+	}
+	return args, env
+}
+
+// architectures is config.json's architectures in modelDir, or nil.
+func architectures(modelDir string) []string {
 	var cfg struct {
 		Architectures []string `json:"architectures"`
 	}
 	if b, err := os.ReadFile(filepath.Join(modelDir, "config.json")); err == nil {
 		json.Unmarshal(b, &cfg)
 	}
-	switch {
-	case m.Task == contract.TaskTranscription && slices.Equal(cfg.Architectures, []string{"Qwen3ASRForConditionalGeneration"}):
-		args = append(args, "--hf-overrides", `{"architectures":["Qwen3ASRRealtimeGeneration"]}`)
-	case cuda && mistral && slices.ContainsFunc(cfg.Architectures, func(a string) bool { return strings.HasPrefix(a, "VoxtralRealtime") }):
-		args = append(args, "--compilation-config", `{"cudagraph_mode":"PIECEWISE"}`)
-		env = append(env, "VLLM_DISABLE_COMPILE_CACHE=1")
-	}
-	return args, env
+	return cfg.Architectures
+}
+
+// voxtralRealtime reports whether archs name Voxtral Realtime, whose
+// Transformers name is VoxtralRealtimeForConditionalGeneration.
+func voxtralRealtime(archs []string) bool {
+	return slices.ContainsFunc(archs, func(a string) bool { return strings.HasPrefix(a, "VoxtralRealtime") })
+}
+
+// LiveOnly reports whether a speech model transcribes only through
+// /v1/realtime. Voxtral Realtime needs new audio at every decode step, so an
+// upload to /v1/audio/transcriptions gets the audio once and then generates
+// from zeros until max tokens; the placement loop checks it with a realtime
+// session instead.
+func (a *Adapter) LiveOnly(model string) bool {
+	dir, err := a.models.Ready(model)
+	return err == nil && voxtralRealtime(architectures(dir))
 }
 
 // reasoningParsers035 are the reasoning parser names vLLM 0.35.0 registers,

@@ -11,15 +11,20 @@
 package placement
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"slices"
@@ -952,6 +957,9 @@ func (l *Loop) testPrompt(ctx context.Context, ad runtime.Adapter, m contract.Pl
 		return 0, fmt.Errorf("test prompt: model has no endpoint")
 	}
 	if m.Task == contract.TaskTranscription {
+		if lo, ok := ad.(interface{ LiveOnly(model string) bool }); ok && lo.LiveOnly(name) {
+			return 0, testRealtime(ctx, base, name)
+		}
 		return 0, l.testTranscription(ctx, base, name)
 	}
 	if e, ok := ad.(interface{ Embedding(model string) bool }); ok && e.Embedding(name) {
@@ -1030,6 +1038,157 @@ func (l *Loop) testEmbedding(ctx context.Context, base, name string) error {
 		return fmt.Errorf("test embedding: reply holds no embedding")
 	}
 	return nil
+}
+
+// testRealtime runs one /v1/realtime session straight to the runtime, the
+// way a live client does: session.update, commit, one second of 16 kHz
+// silence, then the final commit. It passes once transcription.done arrives
+// and fails on an error event, a closed connection or after two minutes.
+func testRealtime(ctx context.Context, base, name string) error {
+	u, err := url.Parse(base)
+	if err != nil {
+		return err
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", u.Host)
+	if err != nil {
+		return fmt.Errorf("test realtime: %w", err)
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(2 * time.Minute)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+
+	key := make([]byte, 16)
+	crand.Read(key)
+	fmt.Fprintf(conn, "GET /v1/realtime HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+		u.Host, base64.StdEncoding.EncodeToString(key))
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return fmt.Errorf("test realtime: %w", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		return fmt.Errorf("test realtime: runtime replied %s to the upgrade", resp.Status)
+	}
+	send := func(v any) error {
+		b, _ := json.Marshal(v)
+		return writeFrame(conn, b)
+	}
+	pcm := make([]byte, 16000*2)
+	for _, ev := range []any{
+		map[string]any{"type": "session.update", "model": name},
+		map[string]any{"type": "input_audio_buffer.commit"},
+		map[string]any{"type": "input_audio_buffer.append", "audio": base64.StdEncoding.EncodeToString(pcm)},
+		map[string]any{"type": "input_audio_buffer.commit", "final": true},
+	} {
+		if err := send(ev); err != nil {
+			return fmt.Errorf("test realtime: %w", err)
+		}
+	}
+	for {
+		op, msg, err := readFrame(br)
+		if err != nil {
+			return fmt.Errorf("test realtime: no transcription.done: %w", err)
+		}
+		if op == 8 {
+			return fmt.Errorf("test realtime: runtime closed the session before transcription.done")
+		}
+		if op != 1 {
+			continue
+		}
+		var ev struct {
+			Type  string          `json:"type"`
+			Error json.RawMessage `json:"error"`
+		}
+		json.Unmarshal(msg, &ev)
+		switch ev.Type {
+		case "transcription.done":
+			return nil
+		case "error":
+			return fmt.Errorf("test realtime: runtime error %s", ev.Error)
+		}
+	}
+}
+
+// writeFrame writes one masked WebSocket text frame, as a client must.
+func writeFrame(w io.Writer, payload []byte) error {
+	hdr := []byte{0x81}
+	switch n := len(payload); {
+	case n < 126:
+		hdr = append(hdr, 0x80|byte(n))
+	case n <= 0xffff:
+		hdr = append(hdr, 0x80|126, byte(n>>8), byte(n))
+	default:
+		hdr = binary.BigEndian.AppendUint64(append(hdr, 0x80|127), uint64(n))
+	}
+	mask := make([]byte, 4)
+	crand.Read(mask)
+	masked := make([]byte, len(payload))
+	for i, c := range payload {
+		masked[i] = c ^ mask[i%4]
+	}
+	_, err := w.Write(append(append(hdr, mask...), masked...))
+	return err
+}
+
+// readFrame reads one WebSocket message from the server, joining
+// continuation frames, and returns its opcode and payload. Messages over
+// 1 MB are refused.
+func readFrame(r *bufio.Reader) (byte, []byte, error) {
+	var op byte
+	var msg []byte
+	for {
+		var h [2]byte
+		if _, err := io.ReadFull(r, h[:]); err != nil {
+			return 0, nil, err
+		}
+		n := uint64(h[1] & 0x7f)
+		switch n {
+		case 126:
+			var b [2]byte
+			if _, err := io.ReadFull(r, b[:]); err != nil {
+				return 0, nil, err
+			}
+			n = uint64(binary.BigEndian.Uint16(b[:]))
+		case 127:
+			var b [8]byte
+			if _, err := io.ReadFull(r, b[:]); err != nil {
+				return 0, nil, err
+			}
+			n = binary.BigEndian.Uint64(b[:])
+		}
+		var mask [4]byte
+		if h[1]&0x80 != 0 {
+			if _, err := io.ReadFull(r, mask[:]); err != nil {
+				return 0, nil, err
+			}
+		}
+		if n > 1<<20 || uint64(len(msg))+n > 1<<20 {
+			return 0, nil, fmt.Errorf("websocket message over 1 MB")
+		}
+		p := make([]byte, n)
+		if _, err := io.ReadFull(r, p); err != nil {
+			return 0, nil, err
+		}
+		if h[1]&0x80 != 0 {
+			for i := range p {
+				p[i] ^= mask[i%4]
+			}
+		}
+		if o := h[0] & 0x0f; o != 0 {
+			op = o
+		}
+		msg = append(msg, p...)
+		if h[0]&0x80 != 0 {
+			return op, msg, nil
+		}
+	}
 }
 
 // testTranscription sends one second of 16 kHz silence as a WAV file straight
