@@ -132,7 +132,7 @@ flare is NVIDIA Hyperflare, pinned to 0.8.0 in `internal/runtime/flare`. It serv
 Tender compares what Roundhouse wants with what the node has, and closes the gap one safe step at a time.
 
 1. A heartbeat reply shows a new placement version, and Tender fetches it.
-2. Tender works out which models to add and which to remove.
+2. Tender works out which models to add and which to remove. A model whose settings changed is removed and added again; for vLLM and flare that includes `memory_mb`, which sets their memory share, while llama.cpp and MLX don't use it and keep running.
 3. It checks memory and disk for the additions. If they do not fit, it reports a rejection and changes nothing.
 4. It drains each model being removed: it takes no new requests, lets running ones finish or reach a time limit, then unloads the model.
 5. It installs the runtime if the node lacks it, downloads any missing model and reports progress: a `download_progress` event per 1% of the file (per 256 MB when the size is unknown), at least 2 seconds apart, plus one at 100%.

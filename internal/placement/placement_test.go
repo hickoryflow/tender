@@ -254,6 +254,15 @@ func TestReasoningParserChecked(t *testing.T) {
 	if same(a, b) {
 		t.Error("a changed reasoning parser does not reload the model")
 	}
+	// memory_mb sets vLLM's and flare's memory share, not llama.cpp's.
+	for rt, reload := range map[contract.RuntimeName]bool{contract.VLLM: true, contract.Flare: true, contract.LlamaCpp: false} {
+		a := contract.PlacedModel{Model: "q", Runtime: rt, MemoryMB: 20000}
+		b := a
+		b.MemoryMB = 21000
+		if same(a, b) != !reload {
+			t.Errorf("%s: memory_mb 20000 to 21000 reloads = %v, want %v", rt, !same(a, b), reload)
+		}
+	}
 }
 
 func TestWithLogTail(t *testing.T) {

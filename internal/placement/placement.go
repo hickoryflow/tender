@@ -558,7 +558,10 @@ func same(a, b contract.PlacedModel) bool {
 		a.ReasoningParser == b.ReasoningParser && reflect.DeepEqual(a.Pool, b.Pool) &&
 		a.TokenizerMode == b.TokenizerMode && a.Tokenizer == b.Tokenizer && strings.EqualFold(a.TokenizerSHA256, b.TokenizerSHA256) &&
 		a.ToolCallParser == b.ToolCallParser && reflect.DeepEqual(a.SpeculativeConfig, b.SpeculativeConfig) && a.KVCacheDType == b.KVCacheDType &&
-		reflect.DeepEqual(a.Flare, b.Flare)
+		reflect.DeepEqual(a.Flare, b.Flare) &&
+		// vLLM's --gpu-memory-utilization and flare's --memory-limit come
+		// from memory_mb; llama.cpp and MLX don't use it, so they keep running.
+		(a.MemoryMB == b.MemoryMB || a.Runtime != contract.VLLM && a.Runtime != contract.Flare)
 }
 
 // memNeedMB is the memory a model needs: its MemoryMB, but never less than its
