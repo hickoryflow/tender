@@ -167,6 +167,7 @@ func New(cfg Config) *Node {
 		Lookup:        n.loop.Endpoint,
 		Rewrite:       cfg.Rewrite,
 		Generated:     n.loop.AddGenerated,
+		LiveOnly:      n.loop.LiveOnly,
 		Logger:        cfg.Logger,
 	})
 	if cfg.State.Paused {

@@ -111,6 +111,10 @@ type Config struct {
 	// A stream adds one per delta chunk as it arrives, then the rest of the
 	// runtime's final count, if that is higher; a whole reply adds its usage.
 	Generated func(model string, tokens int)
+	// LiveOnly, when set, reports a speech model that transcribes only
+	// through /v1/realtime, such as Voxtral Realtime. Its uploads get 404:
+	// it would decode an upload from zeros until its token limit.
+	LiveOnly func(model string) bool
 }
 
 // Proxy is an http.Handler for the inference endpoints.
@@ -403,7 +407,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(sw, http.StatusNotFound, "model not loaded on this node")
 		return
 	}
-	if transcribe != (task == contract.TaskTranscription) {
+	if transcribe != (task == contract.TaskTranscription) ||
+		r.URL.Path == PathTranscriptions && p.cfg.LiveOnly != nil && p.cfg.LiveOnly(claims.Model) {
 		writeError(sw, http.StatusNotFound, "model does not serve "+r.URL.Path)
 		return
 	}

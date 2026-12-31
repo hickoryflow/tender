@@ -96,7 +96,8 @@ func newFixture(t *testing.T, handler http.HandlerFunc) *fixture {
 			defer f.genMu.Unlock()
 			f.gen[model] += n
 		},
-		Logger: slog.New(slog.NewTextHandler(logs, nil)),
+		LiveOnly: func(model string) bool { return model == "asr-live" },
+		Logger:   slog.New(slog.NewTextHandler(logs, nil)),
 	})
 	f.server = httptest.NewServer(f.proxy)
 	t.Cleanup(f.server.Close)
@@ -672,6 +673,7 @@ func TestTranscription(t *testing.T) {
 		{"token for another model", PathTranscriptions, "other", "asr", 1000, 401},
 		{"chat model", PathTranscriptions, "qwen", "qwen", 1000, 404},
 		{"over 25 MB", PathTranscriptions, "asr", "asr", MaxAudioBytes, 413},
+		{"live-only model", PathTranscriptions, "asr-live", "asr-live", 1000, 404},
 	} {
 		if got := post(c.path, c.token, c.model, c.pad); got != c.want {
 			t.Errorf("%s: status %d, want %d", c.name, got, c.want)

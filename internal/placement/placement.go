@@ -192,6 +192,20 @@ func (l *Loop) Loaded() []contract.LoadedModel {
 	return out
 }
 
+// LiveOnly reports whether a placed speech model transcribes only through
+// /v1/realtime, as its adapter says, for the proxy and the readiness check.
+func (l *Loop) LiveOnly(name string) bool {
+	l.mu.Lock()
+	m := l.models[name]
+	var ad runtime.Adapter
+	if m != nil && m.spec.Task == contract.TaskTranscription {
+		ad = l.adapters[m.spec.Runtime]
+	}
+	l.mu.Unlock()
+	lo, ok := ad.(interface{ LiveOnly(model string) bool })
+	return ok && lo.LiveOnly(name)
+}
+
 // AddGenerated counts completion tokens the proxy passed for a model. The
 // count lives with the model's entry, so it starts from 0 when the model is
 // loaded again, and survives a crash and restart of its runtime.
@@ -957,7 +971,7 @@ func (l *Loop) testPrompt(ctx context.Context, ad runtime.Adapter, m contract.Pl
 		return 0, fmt.Errorf("test prompt: model has no endpoint")
 	}
 	if m.Task == contract.TaskTranscription {
-		if lo, ok := ad.(interface{ LiveOnly(model string) bool }); ok && lo.LiveOnly(name) {
+		if l.LiveOnly(name) {
 			return 0, testRealtime(ctx, base, name)
 		}
 		return 0, l.testTranscription(ctx, base, name)
