@@ -86,6 +86,8 @@ func newFixture(t *testing.T, handler http.HandlerFunc) *fixture {
 				return "", "", "", false
 			case strings.HasPrefix(model, "asr"):
 				return rt.URL, contract.VLLM, contract.TaskTranscription, true
+			case model == "faces":
+				return rt.URL, contract.ONNX, contract.TaskFaces, true
 			case strings.HasPrefix(model, "vllm"):
 				return rt.URL, contract.VLLM, "", true
 			}
@@ -619,6 +621,7 @@ func TestGeneratedTokens(t *testing.T) {
 }
 
 // A transcription model (contract 1.26.0) is reached only on its two paths,
+// and a face model (1.27.0) only on /v1/faces,
 // routed by the multipart model field or the realtime model query, each
 // checked against the token; the realtime WebSocket is relayed both ways.
 func TestTranscription(t *testing.T) {
@@ -672,15 +675,21 @@ func TestTranscription(t *testing.T) {
 		{"transcribes", PathTranscriptions, "asr", "asr", 1000, 200},
 		{"token for another model", PathTranscriptions, "other", "asr", 1000, 401},
 		{"chat model", PathTranscriptions, "qwen", "qwen", 1000, 404},
-		{"over 25 MB", PathTranscriptions, "asr", "asr", MaxAudioBytes, 413},
+		{"over 25 MB", PathTranscriptions, "asr", "asr", MaxUploadBytes, 413},
 		{"live-only model", PathTranscriptions, "asr-live", "asr-live", 1000, 404},
+		{"faces", PathFaces, "faces", "faces", 1000, 200},
+		{"faces image over 25 MB", PathFaces, "faces", "faces", MaxUploadBytes, 413},
+		{"faces on a transcription model", PathFaces, "asr", "asr", 1000, 404},
+		{"transcription on a face model", PathTranscriptions, "faces", "faces", 1000, 404},
 	} {
 		if got := post(c.path, c.token, c.model, c.pad); got != c.want {
 			t.Errorf("%s: status %d, want %d", c.name, got, c.want)
 		}
 	}
-	if resp, _ := f.do(PathChatCompletions, f.token(validClaims("asr")), `{"model":"asr"}`); resp.StatusCode != 404 {
-		t.Errorf("chat on a transcription model: status %d, want 404", resp.StatusCode)
+	for _, m := range []string{"asr", "faces"} {
+		if resp, _ := f.do(PathChatCompletions, f.token(validClaims(m)), `{"model":"`+m+`"}`); resp.StatusCode != 404 {
+			t.Errorf("chat on %s: status %d, want 404", m, resp.StatusCode)
+		}
 	}
 
 	upgrade := func(token, model string) (string, net.Conn) {

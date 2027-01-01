@@ -37,6 +37,7 @@ import (
 	"github.com/hickoryflow/tender/internal/runtime/flare"
 	"github.com/hickoryflow/tender/internal/runtime/llamacpp"
 	"github.com/hickoryflow/tender/internal/runtime/mlx"
+	"github.com/hickoryflow/tender/internal/runtime/onnx"
 	"github.com/hickoryflow/tender/internal/runtime/supervise"
 	"github.com/hickoryflow/tender/internal/runtime/vllm"
 	"github.com/hickoryflow/tender/internal/service"
@@ -139,7 +140,8 @@ func loadAll() (config.Config, *state.State, error) {
 }
 
 // adapters is the set of runtimes this machine can run: llama.cpp everywhere,
-// vLLM on Linux and WSL with a working NVIDIA GPU, MLX on Apple silicon. The
+// vLLM on Linux and WSL with a working NVIDIA GPU, MLX on Apple silicon, and
+// ONNX Runtime for face models wherever its CPU build runs. The
 // placement loop picks one per model from the placement's runtime. rewrite is
 // the proxy's body rewrite, set when MLX is among them.
 type adapters struct {
@@ -161,6 +163,9 @@ func newAdapters(cfg config.Config, onEvent func(string, supervise.Event)) adapt
 		ads.list = append(ads.list,
 			vllm.New(vllm.Config{RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent}),
 			flare.New(flare.Config{RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent}))
+	}
+	if onnx.Supported() {
+		ads.list = append(ads.list, onnx.New(onnx.Config{RuntimeDir: cfg.RuntimesDir, ModelDir: cfg.ModelDir, StateDir: stateDir, OnEvent: onEvent}))
 	}
 	return ads
 }

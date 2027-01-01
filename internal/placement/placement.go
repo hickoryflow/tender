@@ -19,6 +19,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"log/slog"
 	"mime/multipart"
@@ -646,8 +648,11 @@ func (l *Loop) fit(ctx context.Context, add []contract.PlacedModel, remove []str
 		if m.Flare != nil && m.Runtime != contract.Flare {
 			return fmt.Sprintf("model %s has flare settings but runs on %s", m.Model, m.Runtime), m.Model
 		}
-		if m.Task != "" && (m.Task != contract.TaskTranscription || m.Runtime != contract.VLLM || m.Pool != nil) {
-			return fmt.Sprintf("model %s has task %q, which Tender serves only as transcription on vllm without a pool", m.Model, m.Task), m.Model
+		if task := map[contract.RuntimeName]string{contract.VLLM: contract.TaskTranscription, contract.ONNX: contract.TaskFaces}[m.Runtime]; m.Task != "" && (m.Task != task || m.Pool != nil) {
+			return fmt.Sprintf("model %s has task %q, which Tender serves only as transcription on vllm or faces on onnx, without a pool", m.Model, m.Task), m.Model
+		}
+		if m.Runtime == contract.ONNX && m.Task != contract.TaskFaces {
+			return fmt.Sprintf("model %s runs on onnx, which serves only task faces", m.Model), m.Model
 		}
 		if m.Pool != nil && m.Runtime == contract.MLX {
 			return fmt.Sprintf("model %s is pooled across nodes on %s, which pools only llamacpp, vllm and flare", m.Model, m.Runtime), m.Model
@@ -965,13 +970,16 @@ func (l *Loop) waitHealthy(ctx context.Context, ad runtime.Adapter, name string)
 // in timings, which leaves out prompt processing, and otherwise divides the
 // completion tokens by the wall time. Nothing from the reply is logged.
 // An embedding model cannot generate text, so it gets one tiny embeddings
-// request instead, and a speech-to-text model one second of silence; both
-// report 0 tokens per second.
+// request instead, a speech-to-text model one second of silence, and a face
+// model one blank image; all report 0 tokens per second.
 func (l *Loop) testPrompt(ctx context.Context, ad runtime.Adapter, m contract.PlacedModel) (float64, error) {
 	name := m.Model
 	base, ok := ad.Endpoint(name)
 	if !ok {
 		return 0, fmt.Errorf("test prompt: model has no endpoint")
+	}
+	if m.Task == contract.TaskFaces {
+		return 0, l.testFaces(ctx, base, name)
 	}
 	if m.Task == contract.TaskTranscription {
 		if l.LiveOnly(name) {
@@ -1251,6 +1259,39 @@ func (l *Loop) testTranscription(ctx context.Context, base, name string) error {
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.Text == nil {
 		return fmt.Errorf("test transcription: reply holds no text")
+	}
+	return nil
+}
+
+// testFaces sends one blank 64x64 PNG straight to a face model's runtime,
+// which must answer with no faces.
+func (l *Loop) testFaces(ctx context.Context, base, name string) error {
+	var img bytes.Buffer
+	png.Encode(&img, image.NewGray(image.Rect(0, 0, 64, 64)))
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	mw.WriteField("model", name)
+	fw, _ := mw.CreateFormFile("image", "blank.png")
+	fw.Write(img.Bytes())
+	mw.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/faces", &body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := l.cfg.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("test faces: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("test faces: runtime replied %s", resp.Status)
+	}
+	var out struct {
+		Faces *[]json.RawMessage `json:"faces"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.Faces == nil || len(*out.Faces) != 0 {
+		return fmt.Errorf("test faces: reply to a blank image is not an empty faces list")
 	}
 	return nil
 }

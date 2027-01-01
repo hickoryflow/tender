@@ -2,7 +2,8 @@
 //
 // It serves POST /v1/chat/completions and POST /v1/embeddings, and for a
 // model placed with task transcription (contract 1.26.0) only POST
-// /v1/audio/transcriptions and the GET /v1/realtime WebSocket. Each request
+// /v1/audio/transcriptions and the GET /v1/realtime WebSocket, and for a
+// model placed with task faces (contract 1.27.0) only POST /v1/faces. Each request
 // must carry a Roundhouse-signed EdDSA JWT (see VerifyToken) whose model claim
 // matches the body's model: the JSON model, the multipart model field, or
 // for /v1/realtime the model query parameter. The proxy routes the request by model to the local
@@ -20,7 +21,7 @@
 // The proxy never logs prompt or response content; it logs one lifecycle line
 // per request (path, model, status, duration, no_store, jti). It holds bodies
 // in memory only and writes nothing to disk for any request. It reads a
-// transcription upload's model field with multipart.Reader over those bytes,
+// transcription or faces upload's model field with multipart.Reader over those bytes,
 // never ParseMultipartForm, which spools large files to disk. A realtime
 // WebSocket is relayed frame for frame and never read.
 //
@@ -73,10 +74,21 @@ const (
 	PathEmbeddings      = "/v1/embeddings"
 	PathTranscriptions  = "/v1/audio/transcriptions"
 	PathRealtime        = "/v1/realtime"
+	PathFaces           = "/v1/faces"
 )
 
-// MaxAudioBytes caps a transcription upload, as contract 1.26.0 says.
-const MaxAudioBytes = 25 << 20
+// MaxUploadBytes caps a transcription upload and a faces image, as contracts
+// 1.26.0 and 1.27.0 say.
+const MaxUploadBytes = 25 << 20
+
+// pathTask is the PlacedModel task of the models each multipart or WebSocket
+// path serves. A model with a task serves only its paths, and the chat and
+// embeddings paths serve only models without one.
+var pathTask = map[string]string{
+	PathTranscriptions: contract.TaskTranscription,
+	PathRealtime:       contract.TaskTranscription,
+	PathFaces:          contract.TaskFaces,
+}
 
 // DefaultMaxBodyBytes caps a request body when Config.MaxBodyBytes is zero.
 const DefaultMaxBodyBytes = 64 << 20
@@ -182,7 +194,7 @@ func New(cfg Config) *Proxy {
 				return nil
 			}
 			switch {
-			case f.path == PathEmbeddings || f.path == PathTranscriptions:
+			case f.path == PathEmbeddings || f.path == PathTranscriptions || f.path == PathFaces:
 				resp.Header.Set("X-Tender-Duration-Ms", strconv.FormatFloat(float64(time.Since(f.at))/1e6, 'f', 1, 64))
 			case f.stream && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream"):
 				r := newTimingsReader(resp.Body, f.at, time.Now, f.stripUsage)
@@ -316,7 +328,7 @@ func (p *Proxy) release(model string) {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	method := http.MethodPost
 	switch r.URL.Path {
-	case PathChatCompletions, PathEmbeddings, PathTranscriptions:
+	case PathChatCompletions, PathEmbeddings, PathTranscriptions, PathFaces:
 	case PathRealtime:
 		method = http.MethodGet
 	default:
@@ -354,7 +366,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	claims = c
 
-	transcribe := r.URL.Path == PathTranscriptions || r.URL.Path == PathRealtime
+	upload := r.URL.Path == PathTranscriptions || r.URL.Path == PathFaces
 	var body []byte
 	var head struct {
 		Model         string `json:"model"`
@@ -374,8 +386,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		limit := p.cfg.MaxBodyBytes
-		if transcribe {
-			limit = min(limit, MaxAudioBytes)
+		if upload {
+			limit = min(limit, MaxUploadBytes)
 		}
 		body, err = io.ReadAll(http.MaxBytesReader(sw, r.Body, limit))
 		if err != nil {
@@ -387,7 +399,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if transcribe {
+		if upload {
 			if head.Model = formModel(r.Header.Get("Content-Type"), body); head.Model == "" {
 				writeError(sw, http.StatusBadRequest, "body must be multipart/form-data with a model field")
 				return
@@ -407,7 +419,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(sw, http.StatusNotFound, "model not loaded on this node")
 		return
 	}
-	if transcribe != (task == contract.TaskTranscription) ||
+	if pathTask[r.URL.Path] != task ||
 		r.URL.Path == PathTranscriptions && p.cfg.LiveOnly != nil && p.cfg.LiveOnly(claims.Model) {
 		writeError(sw, http.StatusNotFound, "model does not serve "+r.URL.Path)
 		return
@@ -422,7 +434,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// requests are left as they are.
 	fw := &forward{path: r.URL.Path, model: claims.Model, stream: r.URL.Path == PathChatCompletions && head.Stream}
 	fw.stripUsage = fw.stream && !head.StreamOptions.IncludeUsage && (rt == contract.VLLM || rt == contract.MLX)
-	if !transcribe && (claims.NoStore || p.cfg.Rewrite != nil || fw.stripUsage) {
+	if body != nil && !upload && (claims.NoStore || p.cfg.Rewrite != nil || fw.stripUsage) {
 		if body, err = p.rewrite(claims, body, fw.stripUsage); err != nil {
 			writeError(sw, http.StatusBadRequest, "body must be a JSON object with a model")
 			return

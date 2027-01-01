@@ -5,11 +5,15 @@ package contract
 import "time"
 
 // ContractVersion is the version of api/openapi.yaml these types match.
-const ContractVersion = "1.26.0"
+const ContractVersion = "1.27.0"
 
 // TaskTranscription is PlacedModel.Task for a speech-to-text model (contract
 // 1.26.0).
 const TaskTranscription = "transcription"
+
+// TaskFaces is PlacedModel.Task for a face detector and embedder on onnx
+// (contract 1.27.0).
+const TaskFaces = "faces"
 
 // Control-call signature headers. See the description in api/openapi.yaml.
 const (
@@ -25,6 +29,7 @@ const (
 	VLLM     RuntimeName = "vllm"
 	MLX      RuntimeName = "mlx"
 	Flare    RuntimeName = "flare"
+	ONNX     RuntimeName = "onnx"
 )
 
 type EnrollRequest struct {
@@ -239,8 +244,8 @@ type PlacedModel struct {
 	// --kv-cache-dtype (contract 1.21.0).
 	SpeculativeConfig *SpeculativeConfig `json:"speculative_config,omitempty"`
 	KVCacheDType      string             `json:"kv_cache_dtype,omitempty"`
-	// Task is TaskTranscription for a speech-to-text model, else ""
-	// (contract 1.26.0).
+	// Task is TaskTranscription for a speech-to-text model (contract
+	// 1.26.0), TaskFaces for a face model (1.27.0), else "".
 	Task string `json:"task,omitempty"`
 	// Pool is set when this node runs one rank of a model pooled across nodes.
 	Pool *Pool `json:"pool,omitempty"`

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tender and Roundhouse contract
-  version: 1.26.0
+  version: 1.27.0
   description: |
     The whole interface between Tender (the node client) and Roundhouse.
     This file is the source of truth. Roundhouse keeps an identical copy at
@@ -185,6 +185,59 @@ paths:
         '101': {description: Switching Protocols; the connection is now a WebSocket to the runtime}
         '401': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /v1/faces:
+    post:
+      operationId: faces
+      summary: "Contract 1.27.0 and later: face detection and embeddings for a model placed with task faces (served by Tender's proxy)"
+      description: "Tender runs the model's SCRFD detector (det_10g.onnx) on the image, keeps faces scoring at least min_score, at most max_faces of them by score, then aligns each face to 112x112 by its five landmarks (ArcFace's standard template) and runs the ArcFace embedder (w600k_r50.onnx) on it. Roundhouse has already applied EXIF rotation and re-encoded the image, so Tender ignores any EXIF orientation and reports every coordinate in the pixels of the image as sent. Tender holds the image in memory only, never writes or logs it, its faces or its embeddings, and refuses a body over 25 MB with 413, and an image it can't decode or a bad min_score or max_faces with 400"
+      security: [{inferenceToken: []}]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [model, image]
+              properties:
+                model: {type: string}
+                image: {type: string, format: binary, description: "A JPEG or PNG"}
+                min_score: {type: number, minimum: 0, maximum: 1, default: 0.5, description: "The lowest detection score kept"}
+                max_faces: {type: integer, minimum: 1, maximum: 1000, default: 50, description: "The most faces returned, highest score first"}
+      responses:
+        '200':
+          description: "The faces found, highest score first, none when there are none"
+          headers:
+            X-Tender-Duration-Ms: {description: "Milliseconds, with one decimal, from the proxy forwarding the request to the runtime's response headers", schema: {type: string}}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [image, faces]
+                additionalProperties: false
+                properties:
+                  image:
+                    type: object
+                    required: [width, height]
+                    additionalProperties: false
+                    properties:
+                      width: {type: integer, minimum: 1}
+                      height: {type: integer, minimum: 1}
+                  faces:
+                    type: array
+                    items:
+                      type: object
+                      required: [box, score, landmarks, embedding]
+                      additionalProperties: false
+                      properties:
+                        box: {type: array, minItems: 4, maxItems: 4, items: {type: number}, description: "[x, y, width, height] in pixels from the top left, clipped to the image"}
+                        score: {type: number, minimum: 0, maximum: 1}
+                        landmarks: {type: array, minItems: 5, maxItems: 5, items: {type: array, minItems: 2, maxItems: 2, items: {type: number}}, description: "[x, y] in pixels, not clipped, in SCRFD's order: left eye, right eye, nose tip, left mouth corner, right mouth corner, where left is the image's left"}
+                        embedding: {type: array, minItems: 512, maxItems: 512, items: {type: number}, description: "ArcFace's embedding, L2-normalized to length 1"}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
@@ -449,7 +502,7 @@ components:
         tool_call_parser: {type: string, pattern: '^[a-z0-9][a-z0-9_-]*$', description: "Contract 1.16.0 and later, vllm models only, like reasoning_parser: the tool call parser vLLM extracts tool calls with. Tender starts vLLM with --enable-auto-tool-choice --tool-call-parser <name>; absent means neither flag, and a chat with tools then gets the raw tool-call markup as content. It must be a name the placed runtime_version of vLLM registers (_TOOL_PARSERS_TO_REGISTER in vllm/tool_parsers/__init__.py; 0.36.0 adds ergo and qwen4 to 0.35.0's); any other rejects the placement with placement_rejected naming the model. A change reloads the model. Other runtimes ignore it"}
         speculative_config: {type: object, additionalProperties: false, required: [method, num_speculative_tokens], properties: {method: {type: string, enum: [mtp]}, num_speculative_tokens: {type: integer, minimum: 1, maximum: 8}}, description: "Contract 1.21.0 and later, vllm models only: passed as --speculative-config with this object as JSON. mtp uses the checkpoint's own multi-token-prediction head. Roundhouse counts the draft's memory in memory_mb. If vLLM fails to start with it, Tender starts the model once more without speculation and reports a speculation_disabled event with the reason, instead of failing the placement. A change reloads the model. Absent means no speculation. Other runtimes ignore it"}
         kv_cache_dtype: {type: string, enum: [auto, fp8], description: "Contract 1.21.0 and later, vllm models only: passed as --kv-cache-dtype. Absent means auto. A change reloads the model. Other runtimes ignore it"}
-        task: {type: string, enum: [transcription], description: "Contract 1.26.0 and later, vllm models only: what the model serves. Absent means chat or embeddings, as before. transcription: a speech-to-text model such as Qwen/Qwen3-ASR-1.7B. Tender installs vLLM with its audio extras, serves the model on POST /v1/audio/transcriptions and GET /v1/realtime only (chat and embeddings requests for it get 404), and checks readiness with one second of silence through /v1/audio/transcriptions instead of the test prompt, so its ready event has no tokens_per_second. Tender rejects it on other runtimes and on a pool"}
+        task: {type: string, enum: [transcription, faces], description: "Contract 1.26.0 and later: what the model serves. Absent means chat or embeddings, as before. transcription (vllm models only): a speech-to-text model such as Qwen/Qwen3-ASR-1.7B. Tender installs vLLM with its audio extras, serves the model on POST /v1/audio/transcriptions and GET /v1/realtime only (chat and embeddings requests for it get 404), and checks readiness with one second of silence through /v1/audio/transcriptions instead of the test prompt, so its ready event has no tokens_per_second. faces (contract 1.27.0 and later, onnx models only): a face detector and embedder such as InsightFace buffalo_l. source is an uncompressed tar of the model's .onnx files at the archive's top level, holding at least det_10g.onnx and w600k_r50.onnx; Tender ignores any other file, and fails the load when either is missing. Tender serves the model on POST /v1/faces only (chat, embeddings and transcription requests for it get 404) and checks readiness by running one blank image through it, so its ready event has no tokens_per_second. Tender rejects a task on any other runtime and on a pool, and onnx without task faces"}
         pool:
           type: object
           description: |
@@ -513,5 +566,5 @@ components:
             On a failed Tender update. rolled_back: the new binary was installed and rolled back; final, and the node refuses that version. rejected: its release signature did not match, or this build has no release key; final, and the node refuses that version. retrying: a transient failure, such as a failed download or a checksum mismatch; the node tries again in 10 minutes while the update is still wanted. While the heartbeat reply still offers a version that ended in a final result, the node sends that final result again, at most every 10 minutes; Roundhouse applies it to the pending request for that version once and ignores repeats.
     RuntimeName:
       type: string
-      enum: [llamacpp, vllm, mlx, flare]
-      description: "flare (contract 1.14.0 and later) is NVIDIA Hyperflare, which serves prepared cores on Blackwell GPUs. Its runtime_version is 0.8.0, and runtime_sources is the one release archive for the node's architecture: flare-linux-arm64.tgz (sha256 9d862689009e7e6e60942f734ea4f3d4123cadeedc5d33c2795777a3c617d50e) or flare-linux-amd64.tgz (sha256 58faeb0de9ca79742f5b4bddaa3dbe79d0823846c19bebf9bda9de080a8c573f). Tender unpacks it itself, so it never updates itself"
+      enum: [llamacpp, vllm, mlx, flare, onnx]
+      description: "flare (contract 1.14.0 and later) is NVIDIA Hyperflare, which serves prepared cores on Blackwell GPUs. Its runtime_version is 0.8.0, and runtime_sources is the one release archive for the node's architecture: flare-linux-arm64.tgz (sha256 9d862689009e7e6e60942f734ea4f3d4123cadeedc5d33c2795777a3c617d50e) or flare-linux-amd64.tgz (sha256 58faeb0de9ca79742f5b4bddaa3dbe79d0823846c19bebf9bda9de080a8c573f). Tender unpacks it itself, so it never updates itself. onnx (contract 1.27.0 and later) is ONNX Runtime, which serves models placed with task faces. Its runtime_version is 1.32.0. Tender installs it itself, as it does vLLM, so Roundhouse never sends runtime_sources for it, and rejects any other runtime_version. It runs on the CPU, also on a machine with a GPU, on linux amd64 and arm64 and on Apple silicon"
