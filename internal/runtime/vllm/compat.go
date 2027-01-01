@@ -95,25 +95,28 @@ func (a *Adapter) compatLib(cuda string) string {
 }
 
 // withLib puts dir first on env's LD_LIBRARY_PATH.
-func withLib(env []string, dir string) []string {
+func withLib(env []string, dir string) []string { return prependPath(env, "LD_LIBRARY_PATH", dir) }
+
+// prependPath puts dir first on the colon-separated variable name in env.
+func prependPath(env []string, name, dir string) []string {
 	if dir == "" {
 		return env
 	}
 	out := make([]string, 0, len(env)+1)
 	found := false
 	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, "LD_LIBRARY_PATH="); ok {
+		if v, ok := strings.CutPrefix(kv, name+"="); ok {
 			found = true
 			if v != "" {
-				kv = "LD_LIBRARY_PATH=" + dir + ":" + v
+				kv = name + "=" + dir + ":" + v
 			} else {
-				kv = "LD_LIBRARY_PATH=" + dir
+				kv = name + "=" + dir
 			}
 		}
 		out = append(out, kv)
 	}
 	if !found {
-		out = append(out, "LD_LIBRARY_PATH="+dir)
+		out = append(out, name+"="+dir)
 	}
 	return out
 }

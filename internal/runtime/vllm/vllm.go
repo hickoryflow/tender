@@ -6,6 +6,8 @@ package vllm
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -603,6 +605,9 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	if marker.Accelerator == "cuda" {
 		env = withLib(env, a.compatLib(builds[m.RuntimeVersion].cuda))
 	}
+	// Tools vLLM and its libraries run by name, such as ninja, come from the
+	// venv, which the service's PATH lacks.
+	env = prependPath(env, "PATH", filepath.Join(dir, "venv", "bin"))
 	cc := ""
 	if marker.Accelerator == "cuda" {
 		cc = nvidia.ComputeCapability()
@@ -671,12 +676,16 @@ func (a *Adapter) Waiting(model string) bool {
 
 // tmpDir is the model's TMPDIR, where each vLLM launch leaves a small
 // rendezvous file that Unload deletes.
+// tmpDir is the model's TMPDIR: a short path named by a hash of the model,
+// since vLLM puts its ZMQ IPC sockets there and a socket path must fit in
+// 107 bytes (sockaddr_un), which <state>/vllm/<model>.tmp/<uuid> overran
+// for long model names.
 func (a *Adapter) tmpDir(model string) (string, error) {
-	base, err := a.servers.Files(model)
-	if err != nil {
+	if _, err := a.servers.Files(model); err != nil {
 		return "", err
 	}
-	return base + ".tmp", nil
+	sum := sha256.Sum256([]byte(model))
+	return filepath.Join(a.cfg.StateDir, "vllm", "t", hex.EncodeToString(sum[:6])), nil
 }
 
 // Unload stops the model's server with its engine core and workers.
@@ -692,6 +701,9 @@ func (a *Adapter) Unload(ctx context.Context, model string) error {
 	a.mu.Unlock()
 	if tmp, err := a.tmpDir(model); err == nil {
 		os.RemoveAll(tmp)
+	}
+	if base, err := a.servers.Files(model); err == nil {
+		os.RemoveAll(base + ".tmp") // the TMPDIR before v0.2.40
 	}
 	return nil
 }
