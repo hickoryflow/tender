@@ -332,6 +332,10 @@ func ensureAudio(ctx context.Context, dir string) error {
 //     VLLM_USE_FLASHINFER_MOE_FP4 are gone from vLLM 0.36.0; --kernel-config's
 //     linear_backend_per_quant and --moe-backend replace them, and the
 //     override leaves the FP8 layers on their default kernel.
+//   - GPT-OSS on a compute capability 12.x GPU, such as a GB10, uses Triton
+//     attention. vLLM otherwise picks FlashInfer for its attention sinks, and
+//     FlashInfer 0.7.6 then JIT-builds a prefill kernel with ninja and nvcc,
+//     and nodes have no CUDA toolkit. Triton serves sinks without a build.
 //
 // cc is the GPU's compute capability, "" without CUDA.
 func formatArgs(m contract.PlacedModel, modelDir, cc string) (args, env []string) {
@@ -353,6 +357,8 @@ func formatArgs(m contract.PlacedModel, modelDir, cc string) (args, env []string
 	case cc != "" && mistral && voxtralRealtime(archs):
 		args = append(args, "--compilation-config", `{"cudagraph_mode":"PIECEWISE"}`)
 		env = append(env, "VLLM_DISABLE_COMPILE_CACHE=1")
+	case strings.HasPrefix(cc, "12.") && slices.Equal(archs, []string{"GptOssForCausalLM"}):
+		args = append(args, "--attention-backend", "TRITON_ATTN")
 	case cc == "12.1" && slices.Equal(archs, []string{"NemotronHForCausalLM"}) && nvfp4(modelDir):
 		args = append(args,
 			"--moe-backend", "marlin",
