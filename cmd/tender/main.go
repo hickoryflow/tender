@@ -732,6 +732,9 @@ func run(args []string) error {
 	} else {
 		logger.Warn("no status or control socket; tender status, drain and leave cannot reach this process", "error", err)
 	}
+	if err := service.EnsureOOMPolicy(); err != nil {
+		logger.Warn("could not set OOMPolicy=continue; a runtime killed for memory restarts Tender", "error", err)
+	}
 	n = node.New(ncfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)

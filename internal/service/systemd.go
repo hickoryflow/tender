@@ -28,6 +28,10 @@ func unitPath(name string) string { return filepath.Join(unitDir, name+".service
 //     processes it started keep serving and the next Tender adopts them.
 //   - LimitMEMLOCK=infinity lets a vLLM pool rank's NCCL pin the memory it
 //     registers with the RDMA device.
+//   - OOMPolicy=continue: when the kernel kills a runtime for memory, Tender
+//     keeps running and counts it as that model's crash. systemd's default,
+//     stop, restarted Tender instead, which reloaded the model with a fresh
+//     crash count, in a loop. EnsureOOMPolicy adds it to older units.
 func renderUnit(s Spec) string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
@@ -54,6 +58,7 @@ func renderUnit(s Spec) string {
 	b.WriteString("RestartSec=5\n")
 	b.WriteString("KillMode=process\n")
 	b.WriteString("LimitMEMLOCK=infinity\n")
+	b.WriteString("OOMPolicy=continue\n")
 	b.WriteString("TimeoutStopSec=60\n\n")
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=multi-user.target\n")
@@ -79,6 +84,47 @@ func systemctl(args ...string) (string, error) {
 		return string(out), fmt.Errorf("systemctl %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
+}
+
+// oomDropIn is the drop-in EnsureOOMPolicy writes.
+const oomDropIn = "[Service]\nOOMPolicy=continue\n"
+
+// EnsureOOMPolicy gives the systemd service this process runs in, when it is
+// one `tender install` wrote, OOMPolicy=continue through a drop-in, since a
+// self-update never rewrites the unit. systemd reads it at the daemon-reload,
+// also for the running service. Elsewhere, or without root, it does nothing.
+func EnsureOOMPolicy() error {
+	b, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil || os.Geteuid() != 0 {
+		return nil
+	}
+	name := ""
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if p, ok := strings.CutPrefix(line, "0::"); ok {
+			name, _ = strings.CutSuffix(filepath.Base(p), ".service")
+			if name == filepath.Base(p) {
+				name = ""
+			}
+		}
+	}
+	if name == "" {
+		return nil
+	}
+	if _, err := os.Stat(unitPath(name)); err != nil {
+		return nil
+	}
+	path := filepath.Join(unitPath(name)+".d", "oom-policy.conf")
+	if cur, err := os.ReadFile(path); err == nil && string(cur) == oomDropIn {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := state.WriteFile(path, []byte(oomDropIn), 0o644); err != nil {
+		return err
+	}
+	_, err = systemctl("daemon-reload")
+	return err
 }
 
 func (systemd) Install(s Spec) error {
