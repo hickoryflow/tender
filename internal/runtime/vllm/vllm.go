@@ -325,7 +325,16 @@ func ensureAudio(ctx context.Context, dir string) error {
 //     does: it refuses full graphs for mixed batches, which some of vLLM's
 //     optimizations switch the default to. env gets the card's
 //     VLLM_DISABLE_COMPILE_CACHE=1 with it.
-func formatArgs(m contract.PlacedModel, modelDir string, cuda bool) (args, env []string) {
+//   - NemotronH with NVFP4 weights, such as Nemotron 3 Super, on a GB10 (a
+//     DGX Spark) follows NVIDIA's Spark recipe: Marlin for the NVFP4 experts
+//     and NVFP4 linear layers, and a float16 Mamba state cache in place of
+//     the config's float32. The recipe's VLLM_NVFP4_GEMM_BACKEND and
+//     VLLM_USE_FLASHINFER_MOE_FP4 are gone from vLLM 0.36.0; --kernel-config's
+//     linear_backend_per_quant and --moe-backend replace them, and the
+//     override leaves the FP8 layers on their default kernel.
+//
+// cc is the GPU's compute capability, "" without CUDA.
+func formatArgs(m contract.PlacedModel, modelDir, cc string) (args, env []string) {
 	has := func(pattern string) bool {
 		f, _ := filepath.Glob(filepath.Join(modelDir, pattern))
 		return len(f) > 0
@@ -341,11 +350,43 @@ func formatArgs(m contract.PlacedModel, modelDir string, cuda bool) (args, env [
 	switch {
 	case m.Task == contract.TaskTranscription && slices.Equal(archs, []string{"Qwen3ASRForConditionalGeneration"}):
 		args = append(args, "--hf-overrides", `{"architectures":["Qwen3ASRRealtimeGeneration"]}`)
-	case cuda && mistral && voxtralRealtime(archs):
+	case cc != "" && mistral && voxtralRealtime(archs):
 		args = append(args, "--compilation-config", `{"cudagraph_mode":"PIECEWISE"}`)
 		env = append(env, "VLLM_DISABLE_COMPILE_CACHE=1")
+	case cc == "12.1" && slices.Equal(archs, []string{"NemotronHForCausalLM"}) && nvfp4(modelDir):
+		args = append(args,
+			"--moe-backend", "marlin",
+			"--kernel-config", `{"linear_backend_per_quant":{"nvfp4_w4a4":"marlin"}}`,
+			"--mamba-ssm-cache-dtype", "float16")
 	}
 	return args, env
+}
+
+// nvfp4 reports whether config.json's ModelOpt quantization is NVFP4, or
+// MIXED_PRECISION with NVFP4 layers.
+func nvfp4(modelDir string) bool {
+	var cfg struct {
+		Q struct {
+			Method string `json:"quant_method"`
+			Algo   string `json:"quant_algo"`
+			Layers map[string]struct {
+				Algo string `json:"quant_algo"`
+			} `json:"quantized_layers"`
+		} `json:"quantization_config"`
+	}
+	b, err := os.ReadFile(filepath.Join(modelDir, "config.json"))
+	if err != nil || json.Unmarshal(b, &cfg) != nil || cfg.Q.Method != "modelopt" {
+		return false
+	}
+	if cfg.Q.Algo == "NVFP4" {
+		return true
+	}
+	for _, l := range cfg.Q.Layers {
+		if cfg.Q.Algo == "MIXED_PRECISION" && l.Algo == "NVFP4" {
+			return true
+		}
+	}
+	return false
 }
 
 // architectures is config.json's architectures in modelDir, or nil.
@@ -556,7 +597,11 @@ func (a *Adapter) Load(ctx context.Context, m contract.PlacedModel) error {
 	if marker.Accelerator == "cuda" {
 		env = withLib(env, a.compatLib(builds[m.RuntimeVersion].cuda))
 	}
-	extraArgs, extraEnv := formatArgs(m, modelDir, marker.Accelerator == "cuda")
+	cc := ""
+	if marker.Accelerator == "cuda" {
+		cc = nvidia.ComputeCapability()
+	}
+	extraArgs, extraEnv := formatArgs(m, modelDir, cc)
 	env = append(env, extraEnv...)
 	p := m.Pool
 	build := func(port int) (supervise.Spec, error) {
